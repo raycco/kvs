@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Write};
+use std::io::{SeekFrom, Write, Seek};
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Deserializer;
@@ -20,7 +20,8 @@ use crate::error::{KvsError, Result};
 /// assert_eq!(val, Some("value".to_owned()));
 /// ```
 pub struct KvStore {
-    map: HashMap<String, String>,
+    // key -> offset
+    index: HashMap<String, u64>,
     log_file: File,
 }
 
@@ -28,29 +29,31 @@ impl KvStore {
     /// Creates a `KvStore`.
     pub fn open(path: impl Into<PathBuf>) -> Result<KvStore> {
         let p = path.into().join("kvs.log");
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .read(true)
             .open(p)?;
-        let mut map = HashMap::new();
-        let reader = BufReader::new(&file);
-        // replay log
-        let stream = Deserializer::from_reader(reader).into_iter::<Command>();
+        let mut last_offset = file.seek(SeekFrom::Start(0))?;
 
-        for entry in stream {
-            let cmd = entry?;
-            match cmd {
-                Command::Set { key, value } => {
-                    map.insert(key, value);
+        let mut index = HashMap::new();
+        // replay log
+        let mut stream = Deserializer::from_reader(&mut file).into_iter::<Command>();
+
+        while let Some(cmd) = stream.next() {
+            let offset = stream.byte_offset() as u64;
+            match cmd? {
+                Command::Set { key, .. } => {
+                    index.insert(key, last_offset);
                 }
                 Command::Rm { key } => {
-                    map.remove(&key);
+                    index.remove(&key);
                 }
             }
+            last_offset = offset;
         }
         Ok(KvStore {
-            map,
+            index,
             log_file: file,
         })
     }
@@ -64,29 +67,44 @@ impl KvStore {
             value: value.clone(),
         };
         let s = serde_json::to_string(&cmd)?;
+        let offset = self.log_file.stream_position()?;
         write!(self.log_file, "{}", s)?;
         self.log_file.flush()?;
-        self.map.insert(key, value);
+        self.index.insert(key, offset);
         Ok(())
     }
 
     /// Gets the string value of a given string key.
     ///
     /// Returns `None` if the given key does not exist.
-    pub fn get(&self, key: String) -> Result<Option<String>> {
-        Ok(self.map.get(&key).cloned())
+    pub fn get(&mut self, key: String) -> Result<Option<String>> {
+        let &offset = match self.index.get(&key) {
+            Some(o) => o,
+            None => return Ok(None),
+        };
+
+        self.log_file.seek(SeekFrom::Start(offset))?;
+        let mut stream = Deserializer::from_reader(&mut self.log_file).into_iter::<Command>();
+        if let Some(cmd) = stream.next() {
+            match cmd? {
+                Command::Set { value, .. } => Ok(Some(value)),
+                _ => Ok(None),
+            }
+        } else {
+            Err(KvsError::UnexpectedCommandType)
+        }
     }
 
     /// Remove a given key.
     pub fn remove(&mut self, key: String) -> Result<()>{
-        if !self.map.contains_key(&key) {
+        if !self.index.contains_key(&key) {
             return Err(KvsError::KeyNotFound);
         }
         let cmd = Command::Rm { key: key.clone() };
         let s = serde_json::to_string(&cmd)?;
         write!(self.log_file, "{}", s)?;
         self.log_file.flush()?;
-        self.map.remove(&key);
+        self.index.remove(&key);
         Ok(())
     }
 }

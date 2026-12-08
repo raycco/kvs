@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
-use std::process::exit;
+use std::{env::current_dir, process::exit};
+use kvs::{KvStore, KvsError, Result};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,20 +38,41 @@ enum Cmd {
     },
 }
 
-fn main() {
+fn main() -> Result<()>{
+    let mut store = match KvStore::open(current_dir()?) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{}", e);
+            exit(1);
+        }
+    };
+
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Set { key: _, value: _ } => {
-            eprintln!("unimplemented");
-            exit(1);
+        Cmd::Set { key, value, } => {
+            if let Err(e) = store.set(key, value) {
+                println!("{}", e);
+                exit(1);
+            }
         }
-        Cmd::Get { key: _ } => {
-            eprintln!("unimplemented");
-            exit(1);
+        Cmd::Get { key, } => {
+            match store.get(key) {
+                Ok(Some(v)) => println!("{}", v),
+                Ok(None) => println!("Key not found"),
+                Err(_) => todo!(),
+            }
+            // get 找不到，退出码 0
         }
-        Cmd::Rm { key: _ } => {
-            eprintln!("unimplemented");
-            exit(1);
+        Cmd::Rm { key, } => {
+            match store.remove(key) {
+                Ok(()) => {}
+                Err(KvsError::KeyNotFound) => {
+                    println!("Key not found");
+                    exit(1);
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
+    Ok(())
 }

@@ -1,5 +1,3 @@
-#![allow(unused_mut)]
-
 use assert_cmd::prelude::*;
 use kvs::{KvStore, Result};
 use predicates::ord::eq;

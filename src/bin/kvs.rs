@@ -36,16 +36,12 @@ enum Cmd {
         #[arg(help = "A string key")]
         key: String,
     },
+    Compact
 }
 
 fn main() -> Result<()>{
-    let mut store = match KvStore::open(current_dir()?) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{}", e);
-            exit(1);
-        }
-    };
+
+    let mut store = KvStore::open(current_dir()?)?;
 
     let cli = Cli::parse();
     match cli.cmd {
@@ -56,12 +52,11 @@ fn main() -> Result<()>{
             }
         }
         Cmd::Get { key, } => {
-            match store.get(key) {
-                Ok(Some(v)) => println!("{}", v),
-                Ok(None) => println!("Key not found"),
-                Err(_) => todo!(),
+            if let Some(value) = store.get(key)? {
+                println!("{}", value);
+            } else {
+                println!("Key not found");
             }
-            // get 找不到，退出码 0
         }
         Cmd::Rm { key, } => {
             match store.remove(key) {
@@ -71,6 +66,14 @@ fn main() -> Result<()>{
                     exit(1);
                 }
                 Err(e) => return Err(e),
+            }
+        },
+        _ => {
+            let mut store = KvStore::open(current_dir()?)?;
+            for key_id in 0..1000 {
+                let key = format!("key{}", key_id);
+                let value = format!("value{}", key_id);
+                store.set(key, value)?;
             }
         }
     }

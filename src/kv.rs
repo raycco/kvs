@@ -1,76 +1,129 @@
-use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
 use std::io::{SeekFrom, Write, Seek};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Deserializer;
 use crate::error::{KvsError, Result};
 
+const COMPACTION_THRESHOLD: u64 = 1024 * 1024;
+const SEGMENT_MAX_SIZE: u64 = 256 * 1024;
+const DEFAULT_SEGMENT_ID: u64 = 1;
+
+const WAL_FILE_PREFIX: &str = "wal_";
+const WAL_FILE_SUFFIX: &str = ".log";
+
 /// The `KvStore` stores string key/value pairs.
 ///
-/// Key/value pairs are stored in a `HashMap` in memory and not persisted to disk.
-///
-/// Example:
+/// Key/value pairs are persisted to disk in log files. Log files are named after
+/// monotonically increasing generation numbers with a `log` extension name.
+/// A `BTreeMap` in memory stores the keys and the value locations for fast query.
 ///
 /// ```rust
-/// # use kvs::KvStore;
-/// let mut store = KvStore::new();
-/// store.set("key".to_owned(), "value".to_owned());
-/// let val = store.get("key".to_owned());
+/// # use kvs::{KvStore, Result};
+/// # fn try_main() -> Result<()> {
+/// use std::env::current_dir;
+/// let mut store = KvStore::open(current_dir()?)?;
+/// store.set("key".to_owned(), "value".to_owned())?;
+/// let val = store.get("key".to_owned())?;
 /// assert_eq!(val, Some("value".to_owned()));
+/// # Ok(())
+/// # }
 /// ```
 pub struct KvStore {
-    // key -> offset
-    index: HashMap<String, u64>,
-    log_file: File,
+    path: PathBuf,
+    active: Segment,
+    segments: Vec<Segment>,
+    uncompacted: u64
 }
 
 impl KvStore {
     /// Creates a `KvStore`.
-    pub fn open(path: impl Into<PathBuf>) -> Result<KvStore> {
-        let p = path.into().join("kvs.log");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .read(true)
-            .open(p)?;
-        let mut last_offset = file.seek(SeekFrom::Start(0))?;
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        std::fs::create_dir_all(&path)?;
 
-        let mut index = HashMap::new();
-        // replay log
-        let mut stream = Deserializer::from_reader(&mut file).into_iter::<Command>();
+        let ids = scan_segment_ids(&path)?;
+        let mut segments = Vec::new();
+        let mut next_id = DEFAULT_SEGMENT_ID;
+        let mut uncompacted = 0;
 
-        while let Some(cmd) = stream.next() {
-            let offset = stream.byte_offset() as u64;
-            match cmd? {
-                Command::Set { key, .. } => {
-                    index.insert(key, last_offset);
-                }
-                Command::Rm { key } => {
-                    index.remove(&key);
-                }
+        if !ids.is_empty() {
+            for &id in &ids {
+                let seg = create_segment(&path, id)?;
+                uncompacted += seg.size;
+                segments.push(seg);
             }
-            last_offset = offset;
+            next_id = *ids.last().unwrap() + 1;
         }
+
+        let active = if let Some(last) = segments.pop() {
+            last
+        } else {
+            create_segment(&path, next_id)?
+        };
+
+        uncompacted += active.size;
+
         Ok(KvStore {
-            index,
-            log_file: file,
+            path,
+            active,
+            segments,
+            uncompacted
         })
     }
 
     /// Sets the value of a string key to a string.
     ///
     /// If the key already exists, the previous value will be overwritten.
-    pub fn set(&mut self, key: String, value: String) -> Result<()>{
-        let cmd = Command::Set {
-            key: key.clone(),
-            value: value.clone(),
-        };
-        let s = serde_json::to_string(&cmd)?;
-        let offset = self.log_file.stream_position()?;
-        write!(self.log_file, "{}", s)?;
-        self.log_file.flush()?;
-        self.index.insert(key, offset);
+    pub fn set(&mut self, key: String, value: String) -> Result<()> {
+        let cmd = Command::Set { key: key.clone(), value: value };
+        self.write_cmd(key, cmd)?;
+        Ok(())
+    }
+
+    /// Remove a given key.
+    pub fn remove(&mut self, key: String) -> Result<()> {
+        if self.get(key.clone())?.is_none() {
+            return Err(KvsError::KeyNotFound);
+        }
+
+        let cmd = Command::Rm { key: key.clone() };
+        self.write_cmd(key, cmd)?;
+        Ok(())
+    }
+
+    fn write_cmd(&mut self, key: String, cmd: Command) -> Result<()> {
+        let json = serde_json::to_string(&cmd)?;
+
+        let offset = self.active.file.stream_position()?;
+        write!(self.active.file, "{}", json)?;
+        self.active.file.flush()?;
+
+        if let Command::Set{..} = cmd {
+            self.active.index.insert(key, offset);
+        } else {
+            self.active.index.remove(&key);
+        }
+
+        self.active.size = self.active.file.stream_position()?;
+        self.uncompacted += self.active.size - offset;
+
+        if self.active.size > SEGMENT_MAX_SIZE {
+            let new_id = self.active.id + 1;
+            self.rotate_active(new_id)?;
+        }
+
+        if self.uncompacted > COMPACTION_THRESHOLD {
+            self.compact()?;
+        }
+        Ok(())
+    }
+
+    fn rotate_active(&mut self, new_id: u64) -> Result<()> {
+        let new_seg = create_segment(&self.path, new_id)?;
+        let old_seg = std::mem::replace(&mut self.active, new_seg);
+        self.segments.push(old_seg);
         Ok(())
     }
 
@@ -78,40 +131,164 @@ impl KvStore {
     ///
     /// Returns `None` if the given key does not exist.
     pub fn get(&mut self, key: String) -> Result<Option<String>> {
-        let &offset = match self.index.get(&key) {
-            Some(o) => o,
-            None => return Ok(None),
-        };
-
-        self.log_file.seek(SeekFrom::Start(offset))?;
-        let mut stream = Deserializer::from_reader(&mut self.log_file).into_iter::<Command>();
-        if let Some(cmd) = stream.next() {
-            match cmd? {
-                Command::Set { value, .. } => Ok(Some(value)),
-                _ => Ok(None),
-            }
-        } else {
-            Err(KvsError::UnexpectedCommandType)
+        if let Some(&offset) = self.active.index.get(&key) {
+            return self.active.read_from_segment(offset);
         }
+
+        // Reverses an iterator's direction.
+        for seg in self.segments.iter_mut().rev() {
+            if let Some(&offset) = seg.index.get(&key) {
+                return seg.read_from_segment(offset);
+            }
+        }
+        Ok(None)
     }
 
-    /// Remove a given key.
-    pub fn remove(&mut self, key: String) -> Result<()>{
-        if !self.index.contains_key(&key) {
-            return Err(KvsError::KeyNotFound);
+    /// Clears stale entries in the log.
+    pub fn compact(&mut self) -> Result<()> {
+        if self.segments.is_empty() {
+            return Ok(());
         }
-        let cmd = Command::Rm { key: key.clone() };
-        let s = serde_json::to_string(&cmd)?;
-        write!(self.log_file, "{}", s)?;
-        self.log_file.flush()?;
-        self.index.remove(&key);
+
+        let compaction_seg_id = self.active.id + 1;
+        let next_active_id = compaction_seg_id + 1;
+
+        self.rotate_active(next_active_id)?;
+
+        let mut view: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut seen = HashSet::new();
+
+        // Reverses an iterator's direction.
+        for seg in self.segments.iter_mut().rev() {
+            for (k, &off) in &seg.index {
+                if !seen.contains(k) {
+                    seen.insert(k.clone());
+                    view.insert(k.clone(), (seg.id, off));
+                }
+            }
+        }
+
+        let mut compaction_seg = create_segment(&self.path, compaction_seg_id)?;
+
+        for (key, (seg_id, offset)) in view {
+            let seg = self
+                .segments
+                .iter_mut()
+                .find(|s| s.id == seg_id)
+                .unwrap();
+            // Remove no need to write
+            if let Some(val) = seg.read_from_segment(offset)? {
+                let cmd = Command::Set { key: key.clone(), value: val.clone() };
+                let json = serde_json::to_string(&cmd)?;
+                let off = compaction_seg.file.stream_position()?;
+                write!(compaction_seg.file, "{}", json)?;
+                compaction_seg.file.flush()?;
+                compaction_seg.index.insert(key.clone(), off);
+                compaction_seg.size = compaction_seg.file.stream_position()?;
+            }
+        }
+
+        for seg in &self.segments {
+            let path = self.path.join(format!("{}{}{}", WAL_FILE_PREFIX, seg.id, WAL_FILE_SUFFIX));
+            let _ = std::fs::remove_file(path);
+        }
+
+        self.uncompacted = 0;
+
+        self.segments.clear();
+        self.segments.push(compaction_seg);
         Ok(())
     }
 }
-
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Command {
     Set { key: String, value: String },
     Rm { key: String },
+}
+
+struct Segment {
+    // segment id
+    id: u64,
+    file: File,
+    // key -> offset
+    index: HashMap<String, u64>,
+    size: u64,
+}
+
+impl Segment {
+
+    fn read_from_segment(&mut self, offset: u64) -> Result<Option<String>> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        let reader = Deserializer::from_reader(&mut self.file);
+        let mut stream = reader.into_iter::<Command>();
+        if let Some(cmd) = stream.next() {
+            match cmd? {
+                Command::Set { value, .. } => Ok(Some(value)),
+                Command::Rm { .. } => Ok(None),
+            }
+        } else {
+            Err(KvsError::UnexpectedCommandType)
+        }
+    }
+}
+
+fn replay_log(file: &mut File) -> Result<HashMap<String, u64>> {
+    file.seek(SeekFrom::Start(0))?;
+    let de = Deserializer::from_reader(file);
+    let mut stream = de.into_iter::<Command>();
+    let mut index = HashMap::new();
+    let mut start = stream.byte_offset();
+    while let Some(cmd) = stream.next() {
+        let end = stream.byte_offset();
+        match cmd? {
+            Command::Set { key, .. } => {
+                index.insert(key, start as u64);
+            }
+            Command::Rm { key } => {
+                index.remove(&key);
+            }
+        }
+        start = end;
+    }
+    Ok(index)
+}
+
+/// new segment
+fn create_segment(dir: &Path, seg_id: u64) -> Result<Segment> {
+    let path = dir.join(format!("{}{}{}", WAL_FILE_PREFIX, seg_id, WAL_FILE_SUFFIX));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(&path)?;
+    let index = replay_log(&mut file)?;
+    let size = file.stream_position()?;
+    Ok(Segment {
+        id: seg_id,
+        file,
+        index,
+        size,
+    })
+}
+
+fn scan_segment_ids(dir: &Path) -> Result<Vec<u64>> {
+    let mut ids = Vec::new();
+    if !dir.exists() {
+        return Ok(ids);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        let fname_str = fname.to_string_lossy();
+        if let Some(suffix) = fname_str.strip_prefix(WAL_FILE_PREFIX) {
+            if let Some(num_str) = suffix.strip_suffix(WAL_FILE_SUFFIX) {
+                if let Ok(id) = num_str.parse::<u64>() {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
 }

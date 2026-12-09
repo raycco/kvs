@@ -1,10 +1,16 @@
+#![allow(unused)]
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{SeekFrom, Write, Seek};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Deserializer;
 use crate::error::{KvsError, Result};
+use unsigned_varint::{encode, decode};
+use bincode::{serialize, deserialize};
+use serde_cbor;
+use postcard;
 
 const COMPACTION_THRESHOLD: u64 = 1024 * 1024;
 const SEGMENT_MAX_SIZE: u64 = 256 * 1024;
@@ -94,10 +100,10 @@ impl KvStore {
     }
 
     fn write_cmd(&mut self, key: String, cmd: Command) -> Result<()> {
-        let json = serde_json::to_string(&cmd)?;
-
         let offset = self.active.file.stream_position()?;
-        write!(self.active.file, "{}", json)?;
+        //let json = serde_json::to_string(&cmd)?;
+        //write!(self.active.file, "{}", json)?;
+        write_command_varint(&mut self.active.file, &cmd)?;
         self.active.file.flush()?;
 
         if let Command::Set{..} = cmd {
@@ -132,13 +138,13 @@ impl KvStore {
     /// Returns `None` if the given key does not exist.
     pub fn get(&mut self, key: String) -> Result<Option<String>> {
         if let Some(&offset) = self.active.index.get(&key) {
-            return self.active.read_from_segment(offset);
+            return self.active.read_from_segment_ex(offset);
         }
 
         // Reverses an iterator's direction.
         for seg in self.segments.iter_mut().rev() {
             if let Some(&offset) = seg.index.get(&key) {
-                return seg.read_from_segment(offset);
+                return seg.read_from_segment_ex(offset);
             }
         }
         Ok(None)
@@ -177,11 +183,12 @@ impl KvStore {
                 .find(|s| s.id == seg_id)
                 .unwrap();
             // Remove no need to write
-            if let Some(val) = seg.read_from_segment(offset)? {
+            if let Some(val) = seg.read_from_segment_ex(offset)? {
                 let cmd = Command::Set { key: key.clone(), value: val.clone() };
-                let json = serde_json::to_string(&cmd)?;
                 let off = compaction_seg.file.stream_position()?;
-                write!(compaction_seg.file, "{}", json)?;
+                //let json = serde_json::to_string(&cmd)?;
+                //write!(compaction_seg.file, "{}", json)?;
+                write_command_varint(&mut compaction_seg.file, &cmd)?;
                 compaction_seg.file.flush()?;
                 compaction_seg.index.insert(key.clone(), off);
                 compaction_seg.size = compaction_seg.file.stream_position()?;
@@ -231,6 +238,16 @@ impl Segment {
             Err(KvsError::UnexpectedCommandType)
         }
     }
+
+    fn read_from_segment_ex(&mut self, offset: u64) -> Result<Option<String>> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        let cmd = read_command_varint(&mut self.file)?
+                .ok_or(KvsError::UnexpectedCommandType)?;
+        match cmd {
+            Command::Set { value, .. } => Ok(Some(value)),
+            Command::Rm { .. } => Ok(None),
+        }
+    }
 }
 
 fn replay_log(file: &mut File) -> Result<HashMap<String, u64>> {
@@ -254,6 +271,25 @@ fn replay_log(file: &mut File) -> Result<HashMap<String, u64>> {
     Ok(index)
 }
 
+fn replay_log_ex(file: &mut File) -> Result<HashMap<String, u64>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut index = HashMap::new();
+    let mut start = 0u64;
+    while let Some(cmd) = read_command_varint(file)? {
+        let end = file.stream_position()?;
+        match cmd {
+            Command::Set { key, .. } => {
+                index.insert(key, start);
+            }
+            Command::Rm { key } => {
+                index.remove(&key);
+            }
+        }
+        start = end;
+    }
+    Ok(index)
+}
+
 /// new segment
 fn create_segment(dir: &Path, seg_id: u64) -> Result<Segment> {
     let path = dir.join(format!("{}{}{}", WAL_FILE_PREFIX, seg_id, WAL_FILE_SUFFIX));
@@ -262,7 +298,8 @@ fn create_segment(dir: &Path, seg_id: u64) -> Result<Segment> {
         .append(true)
         .read(true)
         .open(&path)?;
-    let index = replay_log(&mut file)?;
+    // let index = replay_log(&mut file)?;
+    let index = replay_log_ex(&mut file)?;
     let size = file.stream_position()?;
     Ok(Segment {
         id: seg_id,
@@ -291,4 +328,45 @@ fn scan_segment_ids(dir: &Path) -> Result<Vec<u64>> {
     }
     ids.sort_unstable();
     Ok(ids)
+}
+
+// Serialize Command：varint len + payload
+fn write_command_varint<W: Write>(w: &mut W, cmd: &Command) -> Result<()> {
+    // let payload = serialize(cmd)?;
+    // let payload = serde_cbor::to_vec(cmd)?;
+    let payload = postcard::to_allocvec(cmd)?;
+    let mut buf = [0u8; 10];
+    let len_enc = encode::u64(payload.len() as u64, &mut buf);
+    w.write_all(len_enc)?;
+    w.write_all(&payload)?;
+    Ok(())
+}
+
+// Deserialize Command: varint len + payload
+fn read_command_varint<R: Read>(r: &mut R) -> Result<Option<Command>> {
+    let mut len_buf = [0u8; 1];
+    let mut varint_acc = Vec::new();
+
+    loop {
+        match r.read_exact(&mut len_buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        varint_acc.push(len_buf[0]);
+        if len_buf[0] & 0x80 == 0 {
+            break;
+        }
+    }
+
+    let (len, _n) = decode::u64(&varint_acc)
+        .map_err(|_| KvsError::UnexpectedCommandType)?;
+    let mut payload = vec![0u8; len as usize];
+    r.read_exact(&mut payload)?;
+    // let cmd = deserialize(&payload)?;
+    // serde_cbor::from_slice(&payload)?;
+    let cmd = postcard::from_bytes(&payload)?;
+    Ok(Some(cmd))
 }

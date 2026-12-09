@@ -11,7 +11,16 @@ pub enum KvsError {
     /// Serialization or deserialization error.
     #[error("{0}")]
     Serde(#[from] serde_json::Error),
-    /// Removing non-existent key error.
+    /// Serialization or deserialization error.
+    #[error("{0}")]
+    SerdeCbor(#[from] serde_cbor::Error),
+    /// Serialization or deserialization error.
+    #[error("{0}")]
+    Bincode(#[from] Box<bincode::ErrorKind>),
+    /// Serialization or deserialization error.
+    #[error("postcard error: {0}")]
+    Postcard(#[from] postcard::Error),
+    /// Serialization or deserialization error.
     #[error("Key not found")]
     KeyNotFound,
     /// Unexpected command type error.

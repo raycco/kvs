@@ -40,18 +40,17 @@ enum Cmd {
 }
 
 fn main() -> Result<()>{
-
-    let mut store = KvStore::open(current_dir()?)?;
-
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Set { key, value, } => {
+            let mut store = KvStore::open(current_dir()?)?;
             if let Err(e) = store.set(key, value) {
                 println!("{}", e);
                 exit(1);
             }
         }
         Cmd::Get { key, } => {
+            let mut store = KvStore::open(current_dir()?)?;
             if let Some(value) = store.get(key)? {
                 println!("{}", value);
             } else {
@@ -59,6 +58,7 @@ fn main() -> Result<()>{
             }
         }
         Cmd::Rm { key, } => {
+            let mut store = KvStore::open(current_dir()?)?;
             match store.remove(key) {
                 Ok(()) => {}
                 Err(KvsError::KeyNotFound) => {

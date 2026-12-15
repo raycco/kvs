@@ -1,0 +1,22 @@
+
+use crate::threadpool::ThreadPool;
+use crate::error::Result;
+use std::thread;
+
+///
+pub struct RayonThreadPool;
+
+impl ThreadPool for RayonThreadPool {
+    fn new(threads: usize) -> Result<Self>
+    where Self: Sized {
+        // 入参 threads 题目说明：本版本不使用
+        Ok(RayonThreadPool)
+    }
+
+    fn spawn<F>(&self, job: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        thread::spawn(job);
+    }
+}

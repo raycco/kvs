@@ -681,8 +681,10 @@ dependencies = [
  "bincode",
  "clap",
  "criterion",
+ "crossbeam-utils",
  "env_logger",
  "log",
+ "panic-control",
  "postcard",
  "predicates",
  "rand 0.10.5",
@@ -777,6 +779,12 @@ name = "pagetable"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69b57830c885fc057ecbf2f1f99f0427c3d102cf2ee5e80a52c09948d45a460e"
+
+[[package]]
+name = "panic-control"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "159973aebc43b4640619042b3bf160e3b6348000a949e37c0806ae6acc79d6c7"
 
 [[package]]
 name = "parking_lot"

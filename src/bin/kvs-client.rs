@@ -1,10 +1,11 @@
 use clap::{Parser, Subcommand};
-use std::{env::current_dir, process::exit};
-use kvs::{KvStore, KvsError, Result};
+use log::LevelFilter;
+use std::{net::SocketAddr, process::exit};
+use kvs::{KvsClient, KvsError, Result};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = env!("CARGO_PKG_NAME"),
+    name = "kvs-client",
     version = env!("CARGO_PKG_VERSION"),
     author = env!("CARGO_PKG_AUTHORS"),
     about = env!("CARGO_PKG_DESCRIPTION"),
@@ -17,6 +18,8 @@ struct Cli {
     cmd: Cmd,
 }
 
+const DEFAULT_ADDR: &str = "127.0.0.1:4000";
+
 #[derive(Debug, Subcommand)]
 enum Cmd {
     /// Set the value of a string key to a string
@@ -25,57 +28,56 @@ enum Cmd {
         key: String,
         #[arg(help = "The string value of the key")]
         value: String,
+        #[arg(long, default_value = DEFAULT_ADDR)]
+        addr: String,
     },
     /// Get the string value of a given string key
     Get {
         #[arg(help = "A string key")]
         key: String,
+        #[arg(long, default_value = DEFAULT_ADDR)]
+        addr: String,
     },
     /// Remove a given key
     Rm {
         #[arg(help = "A string key")]
         key: String,
-    },
-    Compact
+        #[arg(long, default_value = DEFAULT_ADDR)]
+        addr: String,
+    }
 }
 
-fn main() -> Result<()>{
+fn main() -> Result<()> {
+    env_logger::builder().filter_level(LevelFilter::Info).init();
     let cli = Cli::parse();
+
     match cli.cmd {
-        Cmd::Set { key, value, } => {
-            let mut store = KvStore::open(current_dir()?)?;
-            if let Err(e) = store.set(key, value) {
-                println!("{}", e);
-                exit(1);
-            }
-        }
-        Cmd::Get { key, } => {
-            let mut store = KvStore::open(current_dir()?)?;
-            if let Some(value) = store.get(key)? {
+        Cmd::Set { key, value, addr } => {
+            let addr: SocketAddr = addr.parse()?;
+            let mut client = KvsClient::connect(addr)?;
+            client.set(key, value)?;
+        },
+        Cmd::Get { key, addr } => {
+            let addr: SocketAddr = addr.parse()?;
+            let mut client = KvsClient::connect(addr)?;
+            if let Some(value) = client.get(key)? {
                 println!("{}", value);
             } else {
                 println!("Key not found");
             }
-        }
-        Cmd::Rm { key, } => {
-            let mut store = KvStore::open(current_dir()?)?;
-            match store.remove(key) {
+        },
+        Cmd::Rm { key, addr } => {
+            let addr: SocketAddr = addr.parse()?;
+            let mut client = KvsClient::connect(addr)?;
+            match client.remove(key) {
                 Ok(()) => {}
                 Err(KvsError::KeyNotFound) => {
-                    println!("Key not found");
+                    eprintln!("Key not found");
                     exit(1);
                 }
                 Err(e) => return Err(e),
             }
         },
-        _ => {
-            let mut store = KvStore::open(current_dir()?)?;
-            for key_id in 0..1000 {
-                let key = format!("key{}", key_id);
-                let value = format!("value{}", key_id);
-                store.set(key, value)?;
-            }
-        }
-    }
+    };
     Ok(())
 }

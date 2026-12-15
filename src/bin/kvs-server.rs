@@ -1,0 +1,118 @@
+use clap::Parser;
+use log::{LevelFilter, error, info};
+use std::env::current_dir;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use kvs::*;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "kvs-server",
+    version = env!("CARGO_PKG_VERSION"),
+    author = env!("CARGO_PKG_AUTHORS"),
+    about = env!("CARGO_PKG_DESCRIPTION"),
+    disable_help_subcommand = true,
+    propagate_version = false
+)]
+struct Cli {
+    #[arg(long)]
+    addr: Option<String>,
+    #[arg(long)]
+    engine: Option<String>,
+}
+
+const ENGINE_MARK_FILE: &str = ".engine";
+const DEFAULT_ADDR: &str = "127.0.0.1:4000";
+
+#[derive(Debug, PartialEq, Eq)]
+enum EngineKind {
+    Kvs,
+    Sled,
+}
+
+impl EngineKind {
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "kvs" => Some(Self::Kvs),
+            "sled" => Some(Self::Sled),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> &'static str {
+        match self {
+            EngineKind::Kvs => "kvs",
+            EngineKind::Sled => "sled",
+        }
+    }
+}
+
+/// 读取已经保存的引擎标记；不存在返回 None
+fn get_existing_engine() -> Result<Option<EngineKind>> {
+    let p = Path::new(ENGINE_MARK_FILE);
+    if !p.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(p)?;
+    let kind = EngineKind::from_str(content.trim())
+        .ok_or(KvsError::InvalidEngineMark)?;
+    Ok(Some(kind))
+}
+
+fn save_engine_mark(kind: &EngineKind) -> Result<()> {
+    fs::write(ENGINE_MARK_FILE, kind.as_str())?;
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    env_logger::builder().filter_level(LevelFilter::Info).init();
+    let cli = Cli::parse();
+
+    // 解析地址
+    let addr_str = cli.addr.as_deref().unwrap_or(DEFAULT_ADDR);
+    let addr: SocketAddr = addr_str.parse()?;
+
+    // 已有数据里的引擎
+    let existing_engine = get_existing_engine()?;
+
+    // 确定最终引擎
+    let selected_engine = match (cli.engine, existing_engine) {
+        (Some(name), Some(exist)) => {
+            let req = EngineKind::from_str(&name)
+                .ok_or(KvsError::InvalidEngineName(name))?;
+            if req != exist {
+                error!("error: data was persisted with engine {}, cannot use {}", exist.as_str(), req.as_str());
+                return Err(KvsError::EngineMismatch(exist.as_str().to_string(),req.as_str().to_string()));
+            }
+            req
+        }
+        (Some(name), None) => {
+            let req = EngineKind::from_str(&name)
+                .ok_or(KvsError::InvalidEngineName(name))?;
+            save_engine_mark(&req)?;
+            req
+        }
+        (None, Some(exist)) => exist,
+        (None, None) => {
+            let default = EngineKind::Kvs;
+            save_engine_mark(&default)?;
+            default
+        }
+    };
+
+    info!("kvs-server {}", env!("CARGO_PKG_VERSION"));
+    info!("start server, engine: {}, addr: {}", selected_engine.as_str(), addr);
+
+    let engine: Box<dyn KvsEngine> = match selected_engine {
+        EngineKind::Kvs => Box::new(KvsStore::open(current_dir()?)?),
+        EngineKind::Sled => Box::new(SledStore::open(current_dir()?)?),
+    };
+
+    // 创建 KvsServer
+    let mut server = KvsServer::new(addr, engine)?;
+    info!("kvs server listening on {}", addr);
+
+    // 开始运行
+    server.run()?;
+    Ok(())
+}

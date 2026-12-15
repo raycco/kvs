@@ -1,4 +1,4 @@
-use std::io;
+use std::{io, net::AddrParseError};
 use serde_json;
 use thiserror::Error;
 
@@ -8,6 +8,9 @@ pub enum KvsError {
     /// IO error.
     #[error("{0}")]
     Io(#[from] io::Error),
+    /// IO error.
+    #[error("{0}")]
+    AddrParseError(#[from] AddrParseError),
     /// Serialization or deserialization error.
     #[error("{0}")]
     Serde(#[from] serde_json::Error),
@@ -27,6 +30,21 @@ pub enum KvsError {
     /// It indicated a corrupted log or a program bug.
     #[error("Unexpected command type")]
     UnexpectedCommandType,
+    /// Server error
+    #[error("server error: {0}")]
+    ServerError(String),
+    /// Unexpected Response
+    #[error("unexpected response from server")]
+    UnexpectedResponse,
+    ///
+    #[error("invalid engine mark in data directory")]
+    InvalidEngineMark,
+    ///
+    #[error("invalid engine name: {0}")]
+    InvalidEngineName(String),
+    /// existing requested
+    #[error("engine mismatch: data uses {0}, requested {1}")]
+    EngineMismatch(String, String)
 }
 
 /// Result type for kvs.

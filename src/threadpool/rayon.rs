@@ -1,22 +1,24 @@
 
 use crate::threadpool::ThreadPool;
 use crate::error::Result;
-use std::thread;
+use rayon::ThreadPoolBuilder;
+use std::sync::Arc;
 
 ///
-pub struct RayonThreadPool;
+pub struct RayonThreadPool {
+    pool: Arc<rayon::ThreadPool>,
+}
 
 impl ThreadPool for RayonThreadPool {
-    fn new(threads: u32) -> Result<Self>
-    where Self: Sized {
-        // 入参 threads 题目说明：本版本不使用
-        Ok(RayonThreadPool)
+    fn new(threads: usize) -> Result<Self> {
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        Ok(Self { pool: Arc::new(pool) })
     }
 
-    fn spawn<F>(&self, job: F)
-    where
-        F: FnOnce() + Send + 'static,
-    {
-        thread::spawn(job);
+    fn spawn<F: FnOnce() + Send + 'static>(&self, f: F) {
+        self.pool.spawn(f);
     }
 }

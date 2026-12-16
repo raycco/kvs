@@ -7,7 +7,7 @@ use std::thread;
 pub struct NaiveThreadPool;
 
 impl ThreadPool for NaiveThreadPool {
-    fn new(threads: u32) -> Result<Self>
+    fn new(threads: usize) -> Result<Self>
     where Self: Sized {
         // 入参 threads 题目说明：本版本不使用
         Ok(NaiveThreadPool)

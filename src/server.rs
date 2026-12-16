@@ -4,22 +4,20 @@ use log::{error, info};
 use crate::error::{Result, KvsError};
 use crate::common::{Request, Response};
 use crate::engines::KvsEngine;
-use crate::threadpool::{ThreadPool, SharedQueueThreadPool};
+use crate::threadpool::ThreadPool;
 use std::io::{Read, Write};
-use num_cpus;
 
 /// The server of a key value store.
-pub struct KvsServer<E: KvsEngine> {
+pub struct KvsServer<E: KvsEngine, P: ThreadPool> {
     listener: TcpListener,
     engine: E,
-    pool: SharedQueueThreadPool,
+    pool: P,
 }
 
-impl <E: KvsEngine> KvsServer<E> {
+impl <E: KvsEngine, P: ThreadPool> KvsServer<E, P> {
     /// Create a `KvsServer` with a given storage engine.
-    pub fn new(addr: SocketAddr, engine: E) -> Result<Self> {
+    pub fn new(addr: SocketAddr, engine: E, pool: P) -> Result<Self> {
         let listener = TcpListener::bind(addr)?;
-        let pool = SharedQueueThreadPool::new(num_cpus::get() as u32)?;
         Ok(Self { listener, engine, pool })
     }
 

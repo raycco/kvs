@@ -41,7 +41,7 @@ impl SharedQueueThreadPool {
 }
 
 impl ThreadPool for SharedQueueThreadPool {
-    fn new(threads: u32) -> Result<Self> {
+    fn new(threads: usize) -> Result<Self> {
         assert!(threads > 0);
         let (sender, receiver) = unbounded::<Job>();
 

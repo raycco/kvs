@@ -1,10 +1,12 @@
 use clap::Parser;
+use kvs::threadpool::{RayonThreadPool, ThreadPool};
 use log::{Record, error, info};
 use std::io::Write;
 use std::env::current_dir;
 use std::{fs, thread};
 use std::net::SocketAddr;
 use std::path::Path;
+use num_cpus;
 use kvs::*;
 
 #[derive(Debug, Parser)]
@@ -66,8 +68,9 @@ fn save_engine_mark(kind: &EngineKind) -> Result<()> {
 }
 
 fn run_with<E: KvsEngine>(engine: E, addr: SocketAddr) -> Result<()> {
+    let pool = RayonThreadPool::new(num_cpus::get() as usize)?;
     // 创建 KvsServer
-    let mut server = KvsServer::new(addr, engine)?;
+    let mut server = KvsServer::new(addr, engine, pool)?;
     info!("kvs server listening on {}", addr);
 
     // 开始运行

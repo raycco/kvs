@@ -64,6 +64,16 @@ fn save_engine_mark(kind: &EngineKind) -> Result<()> {
     Ok(())
 }
 
+fn run_with<E: KvsEngine>(engine: E, addr: SocketAddr) -> Result<()> {
+    // 创建 KvsServer
+    let mut server = KvsServer::new(addr, engine)?;
+    info!("kvs server listening on {}", addr);
+
+    // 开始运行
+    server.run()?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     env_logger::builder().filter_level(LevelFilter::Info).init();
     let cli = Cli::parse();
@@ -103,16 +113,10 @@ fn main() -> Result<()> {
     info!("kvs-server {}", env!("CARGO_PKG_VERSION"));
     info!("start server, engine: {}, addr: {}", selected_engine.as_str(), addr);
 
-    let engine: Box<dyn KvsEngine> = match selected_engine {
-        EngineKind::Kvs => Box::new(KvsStore::open(current_dir()?)?),
-        EngineKind::Sled => Box::new(SledStore::open(current_dir()?)?),
+    match selected_engine {
+        EngineKind::Kvs => run_with(KvsStore::open(current_dir()?)?, addr)?,
+        EngineKind::Sled => run_with(SledStore::open(current_dir()?)?,addr)?,
     };
 
-    // 创建 KvsServer
-    let mut server = KvsServer::new(addr, engine)?;
-    info!("kvs server listening on {}", addr);
-
-    // 开始运行
-    server.run()?;
     Ok(())
 }

@@ -4,7 +4,7 @@ use sled::Db;
 use std::path::PathBuf;
 
 /// The `SledStore` stores string key/value pairs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SledStore {
     db: Db,
 }
@@ -19,13 +19,13 @@ impl SledStore {
 }
 
 impl KvsEngine for SledStore {
-    fn set(&mut self, key: String, value: String) -> Result<()> {
+    fn set(&self, key: String, value: String) -> Result<()> {
         self.db.insert(key.as_bytes(), value.as_bytes())?;
         self.db.flush()?;
         Ok(())
     }
 
-    fn get(&mut self, key: String) -> Result<Option<String>> {
+    fn get(&self, key: String) -> Result<Option<String>> {
         let maybe_ivec = self.db.get(key.as_bytes())?;
         match maybe_ivec {
             Some(ivec) => {
@@ -37,7 +37,7 @@ impl KvsEngine for SledStore {
         }
     }
 
-    fn remove(&mut self, key: String) -> Result<()> {
+    fn remove(&self, key: String) -> Result<()> {
         let existed = self.db.remove(key.as_bytes())?;
         self.db.flush()?;
         if existed.is_none() {

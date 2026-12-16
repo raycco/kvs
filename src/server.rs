@@ -7,14 +7,14 @@ use crate::engines::KvsEngine;
 use std::io::{Read, Write};
 
 /// The server of a key value store.
-pub struct KvsServer {
+pub struct KvsServer<E: KvsEngine> {
     listener: TcpListener,
-    engine: Box<dyn KvsEngine>,
+    engine: E,
 }
 
-impl KvsServer {
+impl <E: KvsEngine> KvsServer<E> {
     /// Create a `KvsServer` with a given storage engine.
-    pub fn new(addr: SocketAddr, engine: Box<dyn KvsEngine>) -> Result<Self> {
+    pub fn new(addr: SocketAddr, engine: E) -> Result<Self> {
         let listener = TcpListener::bind(addr)?;
         Ok(Self { listener, engine })
     }
@@ -24,7 +24,7 @@ impl KvsServer {
         for stream in self.listener.incoming() {
             match stream {
                 Ok(stream) => {
-                    if let Err(e) = Self::handle_connection(&mut self.engine, stream) {
+                    if let Err(e) = Self::handle_connection(&self.engine, stream) {
                         error!("connection error: {}", e);
                     }
                 }
@@ -34,7 +34,7 @@ impl KvsServer {
         Ok(())
     }
 
-    fn handle_connection(engine: &mut Box<dyn KvsEngine>, mut stream: TcpStream) -> Result<()> {
+    fn handle_connection(engine: &E, mut stream: TcpStream) -> Result<()> {
         let mut len_buf = [0u8; 4];
         stream.read_exact(&mut len_buf)?;
         let len = u32::from_le_bytes(len_buf) as usize;

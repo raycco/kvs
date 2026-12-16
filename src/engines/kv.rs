@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use log::info;
 use serde::{Deserialize, Serialize};
 use serde_json::Deserializer;
 use crate::error::{KvsError, Result};
@@ -36,11 +38,17 @@ const WAL_FILE_SUFFIX: &str = ".log";
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Debug, Clone)]
 pub struct KvStore {
     path: PathBuf,
+    inner: Arc<Mutex<Inner>>,
+}
+
+#[derive(Debug)]
+struct Inner {
     active: Segment,
     segments: Vec<Segment>,
-    uncompacted: u64
+    uncompacted: u64,
 }
 
 impl KvStore {
@@ -71,25 +79,25 @@ impl KvStore {
 
         uncompacted += active.size;
 
+        let inner = Arc::new(Mutex::new(Inner {active, segments, uncompacted}));
+
         Ok(KvStore {
             path,
-            active,
-            segments,
-            uncompacted
+            inner
         })
     }
 
     /// Sets the value of a string key to a string.
     ///
     /// If the key already exists, the previous value will be overwritten.
-    pub fn set(&mut self, key: String, value: String) -> Result<()> {
+    pub fn set(&self, key: String, value: String) -> Result<()> {
         let cmd = Command::Set { key: key.clone(), value: value };
         self.write_cmd(key, cmd)?;
         Ok(())
     }
 
     /// Remove a given key.
-    pub fn remove(&mut self, key: String) -> Result<()> {
+    pub fn remove(&self, key: String) -> Result<()> {
         if self.get(key.clone())?.is_none() {
             return Err(KvsError::KeyNotFound);
         }
@@ -99,50 +107,59 @@ impl KvStore {
         Ok(())
     }
 
-    fn write_cmd(&mut self, key: String, cmd: Command) -> Result<()> {
-        let offset = self.active.file.stream_position()?;
+    fn write_cmd(&self, key: String, cmd: Command) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap();
+
+        let offset = guard.active.file.stream_position()?;
         //let json = serde_json::to_string(&cmd)?;
         //write!(self.active.file, "{}", json)?;
-        write_command_varint(&mut self.active.file, &cmd)?;
-        self.active.file.flush()?;
+        write_command_varint(&mut guard.active.file, &cmd)?;
+        guard.active.file.flush()?;
 
         if let Command::Set{..} = cmd {
-            self.active.index.insert(key, offset);
+            guard.active.index.insert(key, offset);
         } else {
-            self.active.index.remove(&key);
+            guard.active.index.remove(&key);
         }
 
-        self.active.size = self.active.file.stream_position()?;
-        self.uncompacted += self.active.size - offset;
+        let end = guard.active.file.stream_position()?;
+        guard.active.size = end;
+        guard.uncompacted += end - offset;
+        let uncompacted = guard.uncompacted;
+        let current_id = guard.active.id;
 
-        if self.active.size > SEGMENT_MAX_SIZE {
-            let new_id = self.active.id + 1;
+        drop(guard);
+        if end > SEGMENT_MAX_SIZE {
+            let new_id = current_id + 1;
             self.rotate_active(new_id)?;
         }
 
-        if self.uncompacted > COMPACTION_THRESHOLD {
+        if uncompacted > COMPACTION_THRESHOLD {
             self.compact()?;
         }
         Ok(())
     }
 
-    fn rotate_active(&mut self, new_id: u64) -> Result<()> {
+    fn rotate_active(&self, new_id: u64) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap();
         let new_seg = create_segment(&self.path, new_id)?;
-        let old_seg = std::mem::replace(&mut self.active, new_seg);
-        self.segments.push(old_seg);
+        let old_seg = std::mem::replace(&mut guard.active, new_seg);
+        guard.segments.push(old_seg);
         Ok(())
     }
 
     /// Gets the string value of a given string key.
     ///
     /// Returns `None` if the given key does not exist.
-    pub fn get(&mut self, key: String) -> Result<Option<String>> {
-        if let Some(&offset) = self.active.index.get(&key) {
-            return self.active.read_from_segment_ex(offset);
+    pub fn get(&self, key: String) -> Result<Option<String>> {
+        let mut guard = self.inner.lock().unwrap();
+
+        if let Some(&offset) = guard.active.index.get(&key) {
+            return guard.active.read_from_segment_ex(offset);
         }
 
         // Reverses an iterator's direction.
-        for seg in self.segments.iter_mut().rev() {
+        for seg in guard.segments.iter_mut().rev() {
             if let Some(&offset) = seg.index.get(&key) {
                 return seg.read_from_segment_ex(offset);
             }
@@ -151,21 +168,24 @@ impl KvStore {
     }
 
     /// Clears stale entries in the log.
-    pub fn compact(&mut self) -> Result<()> {
-        if self.segments.is_empty() {
+    pub fn compact(&self) -> Result<()> {
+
+        if self.inner.lock().unwrap().segments.is_empty() {
             return Ok(());
         }
 
-        let compaction_seg_id = self.active.id + 1;
+        let compaction_seg_id = self.inner.lock().unwrap().active.id + 1;
         let next_active_id = compaction_seg_id + 1;
 
         self.rotate_active(next_active_id)?;
+
+        let mut guard = self.inner.lock().unwrap();
 
         let mut view: HashMap<String, (u64, u64)> = HashMap::new();
         let mut seen = HashSet::new();
 
         // Reverses an iterator's direction.
-        for seg in self.segments.iter_mut().rev() {
+        for seg in guard.segments.iter_mut().rev() {
             for (k, &off) in &seg.index {
                 if !seen.contains(k) {
                     seen.insert(k.clone());
@@ -177,7 +197,7 @@ impl KvStore {
         let mut compaction_seg = create_segment(&self.path, compaction_seg_id)?;
 
         for (key, (seg_id, offset)) in view {
-            let seg = self
+            let seg = guard
                 .segments
                 .iter_mut()
                 .find(|s| s.id == seg_id)
@@ -195,15 +215,15 @@ impl KvStore {
             }
         }
 
-        for seg in &self.segments {
+        for seg in &guard.segments {
             let path = self.path.join(format!("{}{}{}", WAL_FILE_PREFIX, seg.id, WAL_FILE_SUFFIX));
             let _ = std::fs::remove_file(path);
         }
 
-        self.uncompacted = 0;
+        guard.uncompacted = 0;
 
-        self.segments.clear();
-        self.segments.push(compaction_seg);
+        guard.segments.clear();
+        guard.segments.push(compaction_seg);
         Ok(())
     }
 }
@@ -214,6 +234,7 @@ enum Command {
     Rm { key: String },
 }
 
+#[derive(Debug)]
 struct Segment {
     // segment id
     id: u64,

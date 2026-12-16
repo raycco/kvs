@@ -4,19 +4,22 @@ use log::{error, info};
 use crate::error::{Result, KvsError};
 use crate::common::{Request, Response};
 use crate::engines::KvsEngine;
+use crate::threadpool::{ThreadPool, NaiveThreadPool};
 use std::io::{Read, Write};
 
 /// The server of a key value store.
 pub struct KvsServer<E: KvsEngine> {
     listener: TcpListener,
     engine: E,
+    pool: NaiveThreadPool,
 }
 
 impl <E: KvsEngine> KvsServer<E> {
     /// Create a `KvsServer` with a given storage engine.
     pub fn new(addr: SocketAddr, engine: E) -> Result<Self> {
         let listener = TcpListener::bind(addr)?;
-        Ok(Self { listener, engine })
+        let pool = NaiveThreadPool::new(4)?;
+        Ok(Self { listener, engine, pool })
     }
 
     /// Run the server listening on the given address
@@ -24,9 +27,13 @@ impl <E: KvsEngine> KvsServer<E> {
         for stream in self.listener.incoming() {
             match stream {
                 Ok(stream) => {
-                    if let Err(e) = Self::handle_connection(&self.engine, stream) {
-                        error!("connection error: {}", e);
-                    }
+                    // 这里利用 Clone：每个连接 clone 一份 engine
+                    let engine = self.engine.clone();
+                    self.pool.spawn(move || {
+                        if let Err(e) = Self::handle_connection(&engine, stream) {
+                            eprintln!("connection error: {}", e);
+                        }
+                    });
                 }
                 Err(e) => error!("accept error: {}", e),
             }

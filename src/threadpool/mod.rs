@@ -7,7 +7,7 @@ use crate::error::Result;
 /// Trait for a thread pool.
 pub trait ThreadPool {
     /// 创建池，参数 threads 代表目标线程数
-    fn new(threads: usize) -> Result<Self>
+    fn new(threads: u32) -> Result<Self>
     where Self: Sized;
 
     /// 提交任务，每次在 Naive 版本里直接 spawn 新线程

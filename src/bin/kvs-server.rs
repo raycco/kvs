@@ -1,7 +1,8 @@
 use clap::Parser;
-use log::{LevelFilter, error, info};
+use log::{Record, error, info};
+use std::io::Write;
 use std::env::current_dir;
-use std::fs;
+use std::{fs, thread};
 use std::net::SocketAddr;
 use std::path::Path;
 use kvs::*;
@@ -74,8 +75,32 @@ fn run_with<E: KvsEngine>(engine: E, addr: SocketAddr) -> Result<()> {
     Ok(())
 }
 
+fn format_log(buf: &mut env_logger::fmt::Formatter, record: &Record<'_>) -> std::io::Result<()> {
+    let tid = thread::current().id();
+    let file = record.file().unwrap_or("?");
+    let filename = Path::new(file)
+        .file_name()
+        .and_then(|os| os.to_str())
+        .unwrap_or("?");
+    let line = record.line().unwrap_or(0);
+
+    writeln!(
+        buf,
+        "[{} {:?} {} {}:{}] {}",
+        buf.timestamp(),
+        tid,
+        record.level(),
+        filename,
+        line,
+        record.args()
+    )
+}
+
 fn main() -> Result<()> {
-    env_logger::builder().filter_level(LevelFilter::Info).init();
+    env_logger::builder()
+        .format(format_log)
+        .filter_level(log::LevelFilter::Info)
+        .init();
     let cli = Cli::parse();
 
     // 解析地址

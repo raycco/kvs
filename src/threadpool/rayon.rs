@@ -7,7 +7,7 @@ use std::thread;
 pub struct RayonThreadPool;
 
 impl ThreadPool for RayonThreadPool {
-    fn new(threads: usize) -> Result<Self>
+    fn new(threads: u32) -> Result<Self>
     where Self: Sized {
         // 入参 threads 题目说明：本版本不使用
         Ok(RayonThreadPool)

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 /// Request
 #[derive(Debug, Serialize, Deserialize)]
@@ -15,4 +16,19 @@ pub enum Response {
     Value(String),
     KeyNotFound,
     Error(String),
+}
+
+
+
+///
+#[derive(Clone)]
+pub struct StopHandle {
+    pub(crate) should_stop: Arc<AtomicBool>
+}
+
+impl StopHandle {
+    ///
+    pub fn stop(&self) {
+        self.should_stop.store(true, Ordering::Relaxed);
+    }
 }

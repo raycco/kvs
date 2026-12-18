@@ -31,7 +31,7 @@ where
                 let store = open(dir.path()).unwrap();
                 (dir, store)
             },
-            |(_dir, mut store)| {
+            |(_dir, store)| {
                 for _ in 0..WRITE_COUNT {
                     let k = random_string(MIN_LEN, MAX_LEN);
                     let v = random_string(MIN_LEN, MAX_LEN);
@@ -50,7 +50,7 @@ where
 {
     c.bench_function(name, |b| {
         let dir = TempDir::new().unwrap();
-        let mut store = open(dir.path()).unwrap();
+        let store = open(dir.path()).unwrap();
         let mut keys = Vec::with_capacity(READ_COUNT);
         for _ in 0..READ_COUNT {
             let k = random_string(MIN_LEN, MAX_LEN);

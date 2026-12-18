@@ -74,7 +74,7 @@ fn run_with<E: KvsEngine>(engine: E, addr: SocketAddr) -> Result<()> {
     info!("kvs server listening on {}", addr);
 
     // 开始运行
-    server.run()?;
+    server.0.run()?;
     Ok(())
 }
 

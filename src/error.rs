@@ -44,7 +44,7 @@ pub enum KvsError {
     InvalidEngineName(String),
     /// existing requested
     #[error("engine mismatch: data uses {0}, requested {1}")]
-    EngineMismatch(String, String)
+    EngineMismatch(String, String),
 }
 
 /// Result type for kvs.

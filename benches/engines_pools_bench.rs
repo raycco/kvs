@@ -95,12 +95,12 @@ fn write_kvs<P: ThreadPool>(
             let mut client = match KvsClient::connect(addr) {
                 Ok(c) => c,
                 Err(e) => {
-                    error!("pre-write connect failed: {}", e);
+                    error!("write connect failed: {}", e);
                     return;
                 }
             };
             if let Err(e) = client.set(k, FIXED_VAL.to_string()) {
-                error!("pre-write set failed: {}", e);
+                error!("write set failed: {}", e);
             }
             drop(wg); // -1
         });
@@ -230,11 +230,31 @@ fn bench_sled_shared_write(c: &mut Criterion) {
     );
 }
 
+// SledStore + SharedQueueThreadPool
+fn bench_sled_shared_read(c: &mut Criterion) {
+    bench_read(
+        c,
+        "sled_shared_read",
+        |path| SledStore::open(path),
+        |sz| SharedQueueThreadPool::new(sz),
+    );
+}
+
 // KvsStore + RayonQueueThreadPool
 fn bench_kvs_rayon_write(c: &mut Criterion) {
     bench_write(
         c,
         "kvs_rayon_write",
+        |path| KvsStore::open(path),
+        |sz| RayonThreadPool::new(sz),
+    );
+}
+
+// KvsStore + RayonQueueThreadPool
+fn bench_kvs_rayon_read(c: &mut Criterion) {
+    bench_read(
+        c,
+        "kvs_rayon_read",
         |path| KvsStore::open(path),
         |sz| RayonThreadPool::new(sz),
     );
@@ -250,10 +270,26 @@ fn bench_sled_rayon_write(c: &mut Criterion) {
     );
 }
 
+// SledStore + RayonQueueThreadPool
+fn bench_sled_rayon_read(c: &mut Criterion) {
+    bench_read(
+        c,
+        "sled_rayon_read",
+        |path| SledStore::open(path),
+        |sz| RayonThreadPool::new(sz),
+    );
+}
+
 fn all_benches(c: &mut Criterion) {
     env_logger::builder().filter_level(LevelFilter::Warn).init();
     bench_kvs_shared_write(c);
     bench_kvs_shared_read(c);
+    /*bench_sled_shared_write(c);
+    bench_sled_shared_read(c);
+    bench_kvs_rayon_write(c);
+    bench_kvs_rayon_read(c);
+    bench_sled_rayon_write(c);
+    bench_sled_rayon_read(c);*/
 }
 
 criterion_group!(benches, all_benches);

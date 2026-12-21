@@ -4,13 +4,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use log::info;
 use serde::{Deserialize, Serialize};
 use serde_json::Deserializer;
 use crate::error::{KvsError, Result};
 use unsigned_varint::{encode, decode};
 use bincode::{serialize, deserialize};
+use std::os::unix::io::{AsRawFd, RawFd};
 use serde_cbor;
 use postcard;
 
@@ -41,7 +42,7 @@ const WAL_FILE_SUFFIX: &str = ".log";
 #[derive(Debug, Clone)]
 pub struct KvStore {
     path: PathBuf,
-    inner: Arc<Mutex<Inner>>,
+    inner: Arc<RwLock<Inner>>,
 }
 
 #[derive(Debug)]
@@ -79,7 +80,7 @@ impl KvStore {
 
         uncompacted += active.size;
 
-        let inner = Arc::new(Mutex::new(Inner {active, segments, uncompacted}));
+        let inner = Arc::new(RwLock::new(Inner {active, segments, uncompacted}));
 
         Ok(KvStore {
             path,
@@ -108,13 +109,20 @@ impl KvStore {
     }
 
     fn write_cmd(&self, key: String, cmd: Command) -> Result<()> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.write().unwrap();
 
-        let offset = guard.active.file.stream_position()?;
-        //let json = serde_json::to_string(&cmd)?;
-        //write!(self.active.file, "{}", json)?;
-        write_command_varint(&mut guard.active.file, &cmd)?;
-        guard.active.file.flush()?;
+        let offset;
+        let end;
+        {
+            let mut f_guard = guard.active.file.lock().unwrap();
+            let f = &mut *f_guard;
+            offset = f.stream_position()?;
+            //let json = serde_json::to_string(&cmd)?;
+            //write!(self.active.file, "{}", json)?;
+            write_command_varint(f, &cmd)?;
+            f.flush()?;
+            end = f.stream_position()?;
+        } // f_guard 在这里释放，文件锁释放
 
         if let Command::Set{..} = cmd {
             guard.active.index.insert(key, offset);
@@ -122,7 +130,6 @@ impl KvStore {
             guard.active.index.remove(&key);
         }
 
-        let end = guard.active.file.stream_position()?;
         guard.active.size = end;
         guard.uncompacted += end - offset;
         let uncompacted = guard.uncompacted;
@@ -141,7 +148,7 @@ impl KvStore {
     }
 
     fn rotate_active(&self, new_id: u64) -> Result<()> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.write().unwrap();
         let new_seg = create_segment(&self.path, new_id)?;
         let old_seg = std::mem::replace(&mut guard.active, new_seg);
         guard.segments.push(old_seg);
@@ -152,14 +159,14 @@ impl KvStore {
     ///
     /// Returns `None` if the given key does not exist.
     pub fn get(&self, key: String) -> Result<Option<String>> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.read().unwrap();
 
         if let Some(&offset) = guard.active.index.get(&key) {
             return guard.active.read_from_segment_ex(offset);
         }
 
         // Reverses an iterator's direction.
-        for seg in guard.segments.iter_mut().rev() {
+        for seg in guard.segments.iter().rev() {
             if let Some(&offset) = seg.index.get(&key) {
                 return seg.read_from_segment_ex(offset);
             }
@@ -170,16 +177,16 @@ impl KvStore {
     /// Clears stale entries in the log.
     pub fn compact(&self) -> Result<()> {
 
-        if self.inner.lock().unwrap().segments.is_empty() {
+        if self.inner.read().unwrap().segments.is_empty() {
             return Ok(());
         }
 
-        let compaction_seg_id = self.inner.lock().unwrap().active.id + 1;
+        let compaction_seg_id = self.inner.read().unwrap().active.id + 1;
         let next_active_id = compaction_seg_id + 1;
 
         self.rotate_active(next_active_id)?;
 
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.write().unwrap();
 
         let mut view: HashMap<String, (u64, u64)> = HashMap::new();
         let mut seen = HashSet::new();
@@ -205,13 +212,15 @@ impl KvStore {
             // Remove no need to write
             if let Some(val) = seg.read_from_segment_ex(offset)? {
                 let cmd = Command::Set { key: key.clone(), value: val.clone() };
-                let off = compaction_seg.file.stream_position()?;
+                let mut f_guard = compaction_seg.file.lock().unwrap();
+                let f = &mut *f_guard; // 解引用，拿到 &mut File
+                let off = f.stream_position()?;
                 //let json = serde_json::to_string(&cmd)?;
                 //write!(compaction_seg.file, "{}", json)?;
-                write_command_varint(&mut compaction_seg.file, &cmd)?;
-                compaction_seg.file.flush()?;
+                write_command_varint(f, &cmd)?;
+                f.flush()?;
                 compaction_seg.index.insert(key.clone(), off);
-                compaction_seg.size = compaction_seg.file.stream_position()?;
+                compaction_seg.size = f.stream_position()?;
             }
         }
 
@@ -238,7 +247,7 @@ enum Command {
 struct Segment {
     // segment id
     id: u64,
-    file: File,
+    file: Mutex<File>,
     // key -> offset
     index: HashMap<String, u64>,
     size: u64,
@@ -246,9 +255,11 @@ struct Segment {
 
 impl Segment {
 
-    fn read_from_segment(&mut self, offset: u64) -> Result<Option<String>> {
-        self.file.seek(SeekFrom::Start(offset))?;
-        let reader = Deserializer::from_reader(&mut self.file);
+    fn read_from_segment(&self, offset: u64) -> Result<Option<String>> {
+        let mut f_guard = self.file.lock().unwrap();
+        let f = &mut *f_guard; // 解引用，拿到 &mut File
+        f.seek(SeekFrom::Start(offset))?;
+        let reader = Deserializer::from_reader(f);
         let mut stream = reader.into_iter::<Command>();
         if let Some(cmd) = stream.next() {
             match cmd? {
@@ -260,9 +271,11 @@ impl Segment {
         }
     }
 
-    fn read_from_segment_ex(&mut self, offset: u64) -> Result<Option<String>> {
-        self.file.seek(SeekFrom::Start(offset))?;
-        let cmd = read_command_varint(&mut self.file)?
+    fn read_from_segment_ex(&self, offset: u64) -> Result<Option<String>> {
+        let mut f_guard = self.file.lock().unwrap();
+        let f = &mut *f_guard; // 解引用，拿到 &mut File
+        f.seek(SeekFrom::Start(offset))?;
+        let cmd = read_command_varint(f)?
                 .ok_or(KvsError::UnexpectedCommandType)?;
         match cmd {
             Command::Set { value, .. } => Ok(Some(value)),
@@ -324,7 +337,7 @@ fn create_segment(dir: &Path, seg_id: u64) -> Result<Segment> {
     let size = file.stream_position()?;
     Ok(Segment {
         id: seg_id,
-        file,
+        file: Mutex::new(file),
         index,
         size,
     })

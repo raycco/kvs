@@ -44,6 +44,10 @@ enum Cmd {
         key: String,
         #[arg(long, default_value = DEFAULT_ADDR)]
         addr: String,
+    },
+    Compact {
+        #[arg(long, default_value = DEFAULT_ADDR)]
+        addr: String,
     }
 }
 
@@ -78,6 +82,16 @@ fn main() -> Result<()> {
                 Err(e) => return Err(e),
             }
         },
+        Cmd::Compact { addr } => {
+            let addr: SocketAddr = addr.parse()?;
+            let keys: Vec<String> = (0..1000).map(|i| format!("fixed_key_{:06}", i)).collect();
+            for k in &keys {
+                let mut client = KvsClient::connect(addr)?;
+                if let Err(e) = client.set(k.clone(), "abcdefghijklmnopqrstuvwxyz0123456789".to_string()) {
+                    eprintln!("write set failed: {}", e);
+                }
+            }
+        }
     };
     Ok(())
 }

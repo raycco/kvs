@@ -282,11 +282,11 @@ fn bench_sled_rayon_read(c: &mut Criterion) {
 
 fn all_benches(c: &mut Criterion) {
     env_logger::builder().filter_level(LevelFilter::Warn).init();
-    bench_kvs_shared_write(c);
+    //bench_kvs_shared_write(c);
     bench_kvs_shared_read(c);
-    /*bench_sled_shared_write(c);
+    //bench_sled_shared_write(c);
     bench_sled_shared_read(c);
-    bench_kvs_rayon_write(c);
+    /*bench_kvs_rayon_write(c);
     bench_kvs_rayon_read(c);
     bench_sled_rayon_write(c);
     bench_sled_rayon_read(c);*/

@@ -3,9 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use log::info;
+use log::{error, info};
+use rustix::io::pread;
 use serde::{Deserialize, Serialize};
 use serde_json::Deserializer;
 use crate::error::{KvsError, Result};
@@ -46,8 +48,27 @@ pub struct KvStore {
 }
 
 #[derive(Debug)]
+struct ActiveWriter {
+    file: File
+}
+
+impl ActiveWriter {
+    pub fn new(dir: &Path, seg_id: u64) -> Result<Self> {
+        let path = dir.join(format!("{}{}{}", WAL_FILE_PREFIX, seg_id, WAL_FILE_SUFFIX));
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&path)?;
+        file.seek(SeekFrom::End(0))?;
+        Ok(ActiveWriter{file})
+    }
+}
+
+#[derive(Debug)]
 struct Inner {
     active: Segment,
+    active_writer: ActiveWriter,
     segments: Vec<Segment>,
     uncompacted: u64,
 }
@@ -72,15 +93,24 @@ impl KvStore {
             next_id = *ids.last().unwrap() + 1;
         }
 
+        let active_writer;
         let active = if let Some(last) = segments.pop() {
+            active_writer = ActiveWriter::new(&path, last.id)?;
             last
         } else {
+            active_writer = ActiveWriter::new(&path, next_id)?;
             create_segment(&path, next_id)?
         };
 
         uncompacted += active.size;
 
-        let inner = Arc::new(RwLock::new(Inner {active, segments, uncompacted}));
+        let inner = Inner {
+            active,
+            active_writer,
+            segments,
+            uncompacted: 0,
+        };
+        let inner = Arc::new(RwLock::new(inner));
 
         Ok(KvStore {
             path,
@@ -113,16 +143,12 @@ impl KvStore {
 
         let offset;
         let end;
-        {
-            let mut f_guard = guard.active.file.lock().unwrap();
-            let f = &mut *f_guard;
-            offset = f.stream_position()?;
-            //let json = serde_json::to_string(&cmd)?;
-            //write!(self.active.file, "{}", json)?;
-            write_command_varint(f, &cmd)?;
-            f.flush()?;
-            end = f.stream_position()?;
-        } // f_guard 在这里释放，文件锁释放
+        offset = guard.active_writer.file.stream_position()?;
+        //let json = serde_json::to_string(&cmd)?;
+        //write!(self.active.file, "{}", json)?;
+        write_command_varint(&mut guard.active_writer.file, &cmd)?;
+        guard.active_writer.file.flush()?;
+        end = guard.active_writer.file.stream_position()?;
 
         if let Command::Set{..} = cmd {
             guard.active.index.insert(key, offset);
@@ -149,6 +175,7 @@ impl KvStore {
 
     fn rotate_active(&self, new_id: u64) -> Result<()> {
         let mut guard = self.inner.write().unwrap();
+        guard.active_writer = ActiveWriter::new(&self.path, new_id)?;
         let new_seg = create_segment(&self.path, new_id)?;
         let old_seg = std::mem::replace(&mut guard.active, new_seg);
         guard.segments.push(old_seg);
@@ -201,6 +228,7 @@ impl KvStore {
             }
         }
 
+        let mut compaction_writer = ActiveWriter::new(&self.path, compaction_seg_id)?;
         let mut compaction_seg = create_segment(&self.path, compaction_seg_id)?;
 
         for (key, (seg_id, offset)) in view {
@@ -212,15 +240,13 @@ impl KvStore {
             // Remove no need to write
             if let Some(val) = seg.read_from_segment_ex(offset)? {
                 let cmd = Command::Set { key: key.clone(), value: val.clone() };
-                let mut f_guard = compaction_seg.file.lock().unwrap();
-                let f = &mut *f_guard; // 解引用，拿到 &mut File
-                let off = f.stream_position()?;
+                let off = compaction_writer.file.stream_position()?;
                 //let json = serde_json::to_string(&cmd)?;
                 //write!(compaction_seg.file, "{}", json)?;
-                write_command_varint(f, &cmd)?;
-                f.flush()?;
+                write_command_varint(&mut compaction_writer.file, &cmd)?;
+                compaction_writer.file.flush()?;
                 compaction_seg.index.insert(key.clone(), off);
-                compaction_seg.size = f.stream_position()?;
+                compaction_seg.size = compaction_writer.file.stream_position()?;
             }
         }
 
@@ -243,23 +269,92 @@ enum Command {
     Rm { key: String },
 }
 
+/// 用 pread 模拟顺序 Read，从 base_offset 开始读
+struct PreadReader<'a> {
+    fd: &'a OwnedFd,
+    base_offset: u64,
+    cur: u64,
+}
+
+impl<'a> PreadReader<'a> {
+    fn new(fd: &'a OwnedFd, base_offset: u64) -> Self {
+        Self {
+            fd,
+            base_offset,
+            cur: 0,
+        }
+    }
+}
+
+impl<'a> Read for PreadReader<'a> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let abs = self.base_offset + self.cur;
+        let n = pread(self.fd, buf, abs)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        self.cur += n as u64;
+        Ok(n)
+    }
+}
+
+
+struct BufPreadReader<'a> {
+    fd: &'a OwnedFd,
+    base_offset: u64,
+    cur: u64,
+    buf: [u8; 4096],
+    filled: usize,
+    pos: usize,
+}
+
+impl<'a> BufPreadReader<'a> {
+    fn new(fd: &'a OwnedFd, base_offset: u64) -> Self {
+        Self {
+            fd,
+            base_offset,
+            cur: 0,
+            buf: [0u8; 4096],
+            filled: 0,
+            pos: 0,
+        }
+    }
+}
+
+impl<'a> Read for BufPreadReader<'a> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.filled {
+            // 预读一块
+            let abs = self.base_offset + self.cur;
+            let n = pread(self.fd, &mut self.buf, abs)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            if n == 0 {
+                return Ok(0);
+            }
+            self.filled = n;
+            self.pos = 0;
+        }
+        let avail = &self.buf[self.pos..self.filled];
+        let take = avail.len().min(out.len());
+        out[..take].copy_from_slice(&avail[..take]);
+        self.pos += take;
+        self.cur += take as u64;
+        Ok(take)
+    }
+}
+
 #[derive(Debug)]
 struct Segment {
-    // segment id
     id: u64,
-    file: Mutex<File>,
-    // key -> offset
-    index: HashMap<String, u64>,
+    path: PathBuf,
+    index: HashMap<String, u64>, // key -> offset
     size: u64,
+    fd: OwnedFd,
 }
 
 impl Segment {
 
     fn read_from_segment(&self, offset: u64) -> Result<Option<String>> {
-        let mut f_guard = self.file.lock().unwrap();
-        let f = &mut *f_guard; // 解引用，拿到 &mut File
-        f.seek(SeekFrom::Start(offset))?;
-        let reader = Deserializer::from_reader(f);
+        let mut pr = BufPreadReader::new(&self.fd, offset);
+        let reader = Deserializer::from_reader(&mut pr);
         let mut stream = reader.into_iter::<Command>();
         if let Some(cmd) = stream.next() {
             match cmd? {
@@ -272,10 +367,8 @@ impl Segment {
     }
 
     fn read_from_segment_ex(&self, offset: u64) -> Result<Option<String>> {
-        let mut f_guard = self.file.lock().unwrap();
-        let f = &mut *f_guard; // 解引用，拿到 &mut File
-        f.seek(SeekFrom::Start(offset))?;
-        let cmd = read_command_varint(f)?
+        let mut pr = BufPreadReader::new(&self.fd, offset);
+        let cmd = read_command_varint(&mut pr)?
                 .ok_or(KvsError::UnexpectedCommandType)?;
         match cmd {
             Command::Set { value, .. } => Ok(Some(value)),
@@ -328,18 +421,18 @@ fn replay_log_ex(file: &mut File) -> Result<HashMap<String, u64>> {
 fn create_segment(dir: &Path, seg_id: u64) -> Result<Segment> {
     let path = dir.join(format!("{}{}{}", WAL_FILE_PREFIX, seg_id, WAL_FILE_SUFFIX));
     let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
         .read(true)
         .open(&path)?;
     // let index = replay_log(&mut file)?;
     let index = replay_log_ex(&mut file)?;
     let size = file.stream_position()?;
+    let fd = file.into(); // 转为 OwnedFd，自动 Drop 关闭
     Ok(Segment {
         id: seg_id,
-        file: Mutex::new(file),
+        path,
         index,
         size,
+        fd
     })
 }
 

@@ -20,6 +20,8 @@ sled = "1.0.0-alpha.124"
 crossbeam-channel = "0.5.17"
 num_cpus = "1.17.0"
 rayon = "1.12.0"
+rustix = "1.1.6"
+chrono = "0.4.46"
 
 [dev-dependencies]
 assert_cmd = "2.2.2"

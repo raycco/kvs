@@ -3,6 +3,7 @@ use kvs::threadpool::{RayonThreadPool, ThreadPool};
 use log::{Record, error, info};
 use std::io::Write;
 use std::env::current_dir;
+use std::time::SystemTime;
 use std::{fs, thread};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -86,11 +87,13 @@ fn format_log(buf: &mut env_logger::fmt::Formatter, record: &Record<'_>) -> std:
         .and_then(|os| os.to_str())
         .unwrap_or("?");
     let line = record.line().unwrap_or(0);
+    let now = SystemTime::now();
+    let dt = chrono::DateTime::<chrono::Utc>::from(now);
 
     writeln!(
         buf,
         "[{} {:?} {} {}:{}] {}",
-        buf.timestamp(),
+        dt.format("%Y-%m-%dT%H:%M:%S%.3fZ"), // %.3f 毫秒,
         tid,
         record.level(),
         filename,

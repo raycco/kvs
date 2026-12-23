@@ -1,11 +1,14 @@
 #![allow(unused)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use arc_swap::ArcSwap;
+use crossbeam_skiplist::SkipMap;
 use log::{error, info};
 use rustix::io::pread;
 use serde::{Deserialize, Serialize};
@@ -13,7 +16,6 @@ use serde_json::Deserializer;
 use crate::error::{KvsError, Result};
 use unsigned_varint::{encode, decode};
 use bincode::{serialize, deserialize};
-use std::os::unix::io::{AsRawFd, RawFd};
 use serde_cbor;
 use postcard;
 
@@ -44,33 +46,8 @@ const WAL_FILE_SUFFIX: &str = ".log";
 #[derive(Debug, Clone)]
 pub struct KvStore {
     path: PathBuf,
-    inner: Arc<RwLock<Inner>>,
-}
-
-#[derive(Debug)]
-struct ActiveWriter {
-    file: File
-}
-
-impl ActiveWriter {
-    pub fn new(dir: &Path, seg_id: u64) -> Result<Self> {
-        let path = dir.join(format!("{}{}{}", WAL_FILE_PREFIX, seg_id, WAL_FILE_SUFFIX));
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .read(true)
-            .open(&path)?;
-        file.seek(SeekFrom::End(0))?;
-        Ok(ActiveWriter{file})
-    }
-}
-
-#[derive(Debug)]
-struct Inner {
-    active: Segment,
-    active_writer: ActiveWriter,
-    segments: Vec<Segment>,
-    uncompacted: u64,
+    segments: Arc<ArcSwap<Vec<Segment>>>,
+    active: Arc<ArcSwap<Active>>,
 }
 
 impl KvStore {
@@ -82,39 +59,30 @@ impl KvStore {
         let ids = scan_segment_ids(&path)?;
         let mut segments = Vec::new();
         let mut next_id = DEFAULT_SEGMENT_ID;
-        let mut uncompacted = 0;
 
         if !ids.is_empty() {
             for &id in &ids {
-                let seg = create_segment(&path, id)?;
-                uncompacted += seg.size;
+                let seg = Segment::new(&path, id)?;
                 segments.push(seg);
             }
             next_id = *ids.last().unwrap() + 1;
         }
 
-        let active_writer;
-        let active = if let Some(last) = segments.pop() {
-            active_writer = ActiveWriter::new(&path, last.id)?;
-            last
+        let active: Arc<Active>;
+        let frozen: Vec<Segment>;
+        if let Some(last) = segments.pop() {
+            let a = Active::new(&path, last.id)?;
+            active = Arc::new(a);
+            frozen = segments;
         } else {
-            active_writer = ActiveWriter::new(&path, next_id)?;
-            create_segment(&path, next_id)?
-        };
+            active = Arc::new(Active::new(&path, next_id)?);
+            frozen = Vec::new();
+        }
 
-        uncompacted += active.size;
-
-        let inner = Inner {
-            active,
-            active_writer,
-            segments,
-            uncompacted: 0,
-        };
-        let inner = Arc::new(RwLock::new(inner));
-
-        Ok(KvStore {
+        Ok(Self {
             path,
-            inner
+            segments: Arc::new(ArcSwap::new(Arc::new(frozen))),
+            active: Arc::new(ArcSwap::new(active)),
         })
     }
 
@@ -122,143 +90,120 @@ impl KvStore {
     ///
     /// If the key already exists, the previous value will be overwritten.
     pub fn set(&self, key: String, value: String) -> Result<()> {
-        let cmd = Command::Set { key: key.clone(), value: value };
-        self.write_cmd(key, cmd)?;
-        Ok(())
-    }
+        let cmd = Command::Set { key: key.clone(), value };
+        let active = self.active.load_full();
+        active.write_cmd(key, cmd)?;
 
-    /// Remove a given key.
-    pub fn remove(&self, key: String) -> Result<()> {
-        if self.get(key.clone())?.is_none() {
-            return Err(KvsError::KeyNotFound);
+        let size = active.size.load(Ordering::SeqCst);
+        if size > SEGMENT_MAX_SIZE {
+            let next_active_id = self.active.load_full().id + 1;
+            self.rotate_active(next_active_id)?;
         }
 
-        let cmd = Command::Rm { key: key.clone() };
-        self.write_cmd(key, cmd)?;
-        Ok(())
-    }
-
-    fn write_cmd(&self, key: String, cmd: Command) -> Result<()> {
-        let mut guard = self.inner.write().unwrap();
-
-        let offset;
-        let end;
-        offset = guard.active_writer.file.stream_position()?;
-        //let json = serde_json::to_string(&cmd)?;
-        //write!(self.active.file, "{}", json)?;
-        write_command_varint(&mut guard.active_writer.file, &cmd)?;
-        guard.active_writer.file.flush()?;
-        end = guard.active_writer.file.stream_position()?;
-
-        if let Command::Set{..} = cmd {
-            guard.active.index.insert(key, offset);
-        } else {
-            guard.active.index.remove(&key);
-        }
-
-        guard.active.size = end;
-        guard.uncompacted += end - offset;
-        let uncompacted = guard.uncompacted;
-        let current_id = guard.active.id;
-
-        drop(guard);
-        if end > SEGMENT_MAX_SIZE {
-            let new_id = current_id + 1;
-            self.rotate_active(new_id)?;
-        }
-
-        if uncompacted > COMPACTION_THRESHOLD {
+        // compact 触发，compact 内部会再替换一次冻结列表
+        let total_uncompacted: u64 = self.segments.load_full().iter().map(|s| s.size).sum();
+        if total_uncompacted > COMPACTION_THRESHOLD {
             self.compact()?;
         }
         Ok(())
     }
 
-    fn rotate_active(&self, new_id: u64) -> Result<()> {
-        let mut guard = self.inner.write().unwrap();
-        guard.active_writer = ActiveWriter::new(&self.path, new_id)?;
-        let new_seg = create_segment(&self.path, new_id)?;
-        let old_seg = std::mem::replace(&mut guard.active, new_seg);
-        guard.segments.push(old_seg);
+    ///
+    pub fn remove(&self, key: String) -> Result<()> {
+        if self.get(key.clone())?.is_none() {
+            return Err(KvsError::KeyNotFound);
+        }
+        let cmd = Command::Rm { key: key.clone() };
+        let active = self.active.load_full();
+        active.write_cmd(key, cmd)?;
         Ok(())
     }
 
     /// Gets the string value of a given string key.
     ///
     /// Returns `None` if the given key does not exist.
+    /// 读路径：全程无锁
     pub fn get(&self, key: String) -> Result<Option<String>> {
-        let mut guard = self.inner.read().unwrap();
-
-        if let Some(&offset) = guard.active.index.get(&key) {
-            return guard.active.read_from_segment_ex(offset);
+        let active = self.active.load_full();
+        // 优先内存缓存
+        if let Some(entry) = active.cache.get(&key) {
+            return Ok(Some(entry.value().clone()));
+        }
+        if let Some(entry) = active.index.get(&key) {
+            let offset = *entry.value();
+            return active.read_from_offset(offset);
         }
 
-        // Reverses an iterator's direction.
-        for seg in guard.segments.iter().rev() {
-            if let Some(&offset) = seg.index.get(&key) {
-                return seg.read_from_segment_ex(offset);
+        // 无锁拿到冻结段快照
+        let frozen = self.segments.load_full();
+        // 倒序查找，新的冻结段在前
+        for seg in frozen.iter().rev() {
+            if let Some(&off) = seg.index.get(&key) {
+                return seg.read_from_offset(off);
             }
         }
         Ok(None)
     }
 
-    /// Clears stale entries in the log.
-    pub fn compact(&self) -> Result<()> {
+    fn rotate_active(&self, new_active_id: u64) -> Result<()> {
+        let active = self.active.load_full();
+        let segment = Segment::new(&self.path, active.id)?;
 
-        if self.inner.read().unwrap().segments.is_empty() {
+        // 生成新版本冻结列表
+        let old_segments = self.segments.load_full();
+        let mut new_segments = (*old_segments).clone();
+        new_segments.push(segment);
+        self.segments.store(Arc::new(new_segments));
+
+        // 新 active
+        let new_active = Arc::new(Active::new(&self.path, new_active_id)?);
+        self.active.store(new_active);
+        Ok(())
+    }
+
+    fn compact(&self) -> Result<()> {
+        let segments = self.segments.load_full();
+        if segments.is_empty() {
             return Ok(());
         }
 
-        let compaction_seg_id = self.inner.read().unwrap().active.id + 1;
-        let next_active_id = compaction_seg_id + 1;
+        let compact_seg_id = self.active.load_full().id + 1;
+        let next_active_id = compact_seg_id + 1;
 
         self.rotate_active(next_active_id)?;
 
-        let mut guard = self.inner.write().unwrap();
-
-        let mut view: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut seen = HashSet::new();
-
-        // Reverses an iterator's direction.
-        for seg in guard.segments.iter_mut().rev() {
+        // 合并：保留最新一条记录
+        let mut view = HashMap::new();
+        for seg in segments.iter().rev() {
             for (k, &off) in &seg.index {
-                if !seen.contains(k) {
-                    seen.insert(k.clone());
-                    view.insert(k.clone(), (seg.id, off));
-                }
+                view.entry(k.clone()).or_insert((seg.id, off));
             }
         }
 
-        let mut compaction_writer = ActiveWriter::new(&self.path, compaction_seg_id)?;
-        let mut compaction_seg = create_segment(&self.path, compaction_seg_id)?;
-
-        for (key, (seg_id, offset)) in view {
-            let seg = guard
-                .segments
-                .iter_mut()
-                .find(|s| s.id == seg_id)
-                .unwrap();
-            // Remove no need to write
-            if let Some(val) = seg.read_from_segment_ex(offset)? {
-                let cmd = Command::Set { key: key.clone(), value: val.clone() };
-                let off = compaction_writer.file.stream_position()?;
-                //let json = serde_json::to_string(&cmd)?;
-                //write!(compaction_seg.file, "{}", json)?;
-                write_command_varint(&mut compaction_writer.file, &cmd)?;
-                compaction_writer.file.flush()?;
-                compaction_seg.index.insert(key.clone(), off);
-                compaction_seg.size = compaction_writer.file.stream_position()?;
+        // 写到一个新的 segment
+        let compact_active = Active::new(&self.path, compact_seg_id)?;
+        for (key, (_seg_id, offset)) in view {
+            let val = segments
+                .iter()
+                .find(|s| s.id == _seg_id)
+                .unwrap()
+                .read_from_offset(offset)?;
+            if let Some(v) = val {
+                let cmd = Command::Set { key: key.clone(), value: v };
+                compact_active.write_cmd(key, cmd)?;
             }
         }
 
-        for seg in &guard.segments {
-            let path = self.path.join(format!("{}{}{}", WAL_FILE_PREFIX, seg.id, WAL_FILE_SUFFIX));
-            let _ = std::fs::remove_file(path);
+        // 把这个新 segment 转为冻结段，旧的全部丢弃
+        let compacted_segment = Segment::new(&self.path, compact_seg_id)?;
+
+        // 删除旧文件（best effort）
+        for seg in segments.iter() {
+            let _ = std::fs::remove_file(&seg.path);
         }
 
-        guard.uncompacted = 0;
-
-        guard.segments.clear();
-        guard.segments.push(compaction_seg);
+        // 冻结列表只保留合并后的段
+        self.segments.store(Arc::new(vec![compacted_segment]));
         Ok(())
     }
 }
@@ -341,16 +286,30 @@ impl<'a> Read for BufPreadReader<'a> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Segment {
     id: u64,
     path: PathBuf,
     index: HashMap<String, u64>, // key -> offset
     size: u64,
-    fd: OwnedFd,
+    fd: Arc<OwnedFd>,
 }
 
 impl Segment {
+    fn new(dir: &Path, seg_id: u64) -> Result<Self> {
+        let path = dir.join(format!("{}{}{}", WAL_FILE_PREFIX, seg_id, WAL_FILE_SUFFIX));
+        let mut file = OpenOptions::new().read(true).open(&path)?;
+        let index = replay_log_ex(&mut file)?;
+        let size = file.stream_position()?;
+        let fd = Arc::new(file.into());
+        Ok(Segment {
+            id: seg_id,
+            path,
+            index,
+            size,
+            fd,
+        })
+    }
 
     fn read_from_segment(&self, offset: u64) -> Result<Option<String>> {
         let mut pr = BufPreadReader::new(&self.fd, offset);
@@ -366,10 +325,10 @@ impl Segment {
         }
     }
 
-    fn read_from_segment_ex(&self, offset: u64) -> Result<Option<String>> {
+    fn read_from_offset(&self, offset: u64) -> Result<Option<String>> {
         let mut pr = BufPreadReader::new(&self.fd, offset);
         let cmd = read_command_varint(&mut pr)?
-                .ok_or(KvsError::UnexpectedCommandType)?;
+            .ok_or(KvsError::UnexpectedCommandType)?;
         match cmd {
             Command::Set { value, .. } => Ok(Some(value)),
             Command::Rm { .. } => Ok(None),
@@ -377,25 +336,80 @@ impl Segment {
     }
 }
 
-fn replay_log(file: &mut File) -> Result<HashMap<String, u64>> {
-    file.seek(SeekFrom::Start(0))?;
-    let de = Deserializer::from_reader(file);
-    let mut stream = de.into_iter::<Command>();
-    let mut index = HashMap::new();
-    let mut start = stream.byte_offset();
-    while let Some(cmd) = stream.next() {
-        let end = stream.byte_offset();
-        match cmd? {
-            Command::Set { key, .. } => {
-                index.insert(key, start as u64);
+#[derive(Debug)]
+struct Active {
+    id: u64,
+    path: PathBuf,
+    writer: Mutex<File>,
+    rfd: OwnedFd,
+    index: SkipMap<String, u64>,
+    cache: SkipMap<String, String>,
+    size: Arc<AtomicU64>,
+}
+
+impl Active {
+    fn new(dir: &Path, seg_id: u64) -> Result<Self> {
+        let path = dir.join(format!("{}{}{}", WAL_FILE_PREFIX, seg_id, WAL_FILE_SUFFIX));
+        let mut writer = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(path.clone())?;
+        writer.seek(SeekFrom::End(0))?;
+
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .open(&path.clone())?;
+
+        let index = SkipMap::new();
+        let map = replay_log_ex(&mut reader)?;
+        for (k, off) in map {
+            index.insert(k, off);
+            // 恢复时不预填 value_cache，冷启动回退到读文件
+        }
+        let rfd = reader.into();
+
+        Ok(Self {
+            id: seg_id,
+            path,
+            writer: Mutex::new(writer),
+            rfd,
+            index,
+            cache: SkipMap::new(),
+            size: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    fn write_cmd(&self, key: String, cmd: Command) -> Result<u64> {
+        let mut writer: std::sync::MutexGuard<'_, File> = self.writer.lock().unwrap();
+        let offset = writer.stream_position()?;
+        write_command_varint(&mut *writer, &cmd)?;
+        writer.flush()?;
+        let end = writer.stream_position()?;
+
+        match cmd {
+            Command::Set { value, .. } => {
+                self.index.insert(key.clone(), offset);
+                self.cache.insert(key, value);
             }
-            Command::Rm { key } => {
-                index.remove(&key);
+            Command::Rm { .. } => {
+                self.index.remove(&key);
+                self.cache.remove(&key);
             }
         }
-        start = end;
+        self.size.store(end, Ordering::SeqCst);
+        Ok(end)
     }
-    Ok(index)
+
+    fn read_from_offset(&self, offset: u64) -> Result<Option<String>> {
+        let mut pr = BufPreadReader::new(&self.rfd, offset);
+        let cmd = read_command_varint(&mut pr)?
+            .ok_or(KvsError::UnexpectedCommandType)?;
+        match cmd {
+            Command::Set { value, .. } => Ok(Some(value)),
+            Command::Rm { .. } => Ok(None),
+        }
+    }
 }
 
 fn replay_log_ex(file: &mut File) -> Result<HashMap<String, u64>> {
@@ -417,25 +431,6 @@ fn replay_log_ex(file: &mut File) -> Result<HashMap<String, u64>> {
     Ok(index)
 }
 
-/// new segment
-fn create_segment(dir: &Path, seg_id: u64) -> Result<Segment> {
-    let path = dir.join(format!("{}{}{}", WAL_FILE_PREFIX, seg_id, WAL_FILE_SUFFIX));
-    let mut file = OpenOptions::new()
-        .read(true)
-        .open(&path)?;
-    // let index = replay_log(&mut file)?;
-    let index = replay_log_ex(&mut file)?;
-    let size = file.stream_position()?;
-    let fd = file.into(); // 转为 OwnedFd，自动 Drop 关闭
-    Ok(Segment {
-        id: seg_id,
-        path,
-        index,
-        size,
-        fd
-    })
-}
-
 fn scan_segment_ids(dir: &Path) -> Result<Vec<u64>> {
     let mut ids = Vec::new();
     if !dir.exists() {
@@ -445,8 +440,8 @@ fn scan_segment_ids(dir: &Path) -> Result<Vec<u64>> {
         let entry = entry?;
         let fname = entry.file_name();
         let fname_str = fname.to_string_lossy();
-        if let Some(suffix) = fname_str.strip_prefix(WAL_FILE_PREFIX) {
-            if let Some(num_str) = suffix.strip_suffix(WAL_FILE_SUFFIX) {
+        if let Some(name) = fname_str.strip_prefix(WAL_FILE_PREFIX) {
+            if let Some(num_str) = name.strip_suffix(WAL_FILE_SUFFIX) {
                 if let Ok(id) = num_str.parse::<u64>() {
                     ids.push(id);
                 }

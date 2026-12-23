@@ -51,20 +51,21 @@ enum Cmd {
     }
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     env_logger::builder().filter_level(LevelFilter::Info).init();
     let cli = Cli::parse();
 
     match cli.cmd {
         Cmd::Set { key, value, addr } => {
             let addr: SocketAddr = addr.parse()?;
-            let mut client = KvsClient::connect(addr)?;
-            client.set(key, value)?;
+            let mut client = KvsClient::connect(addr).await?;
+            client.set(key, value).await?;
         },
         Cmd::Get { key, addr } => {
             let addr: SocketAddr = addr.parse()?;
-            let mut client = KvsClient::connect(addr)?;
-            if let Some(value) = client.get(key)? {
+            let mut client = KvsClient::connect(addr).await?;
+            if let Some(value) = client.get(key).await? {
                 println!("{}", value);
             } else {
                 println!("Key not found");
@@ -72,8 +73,8 @@ fn main() -> Result<()> {
         },
         Cmd::Rm { key, addr } => {
             let addr: SocketAddr = addr.parse()?;
-            let mut client = KvsClient::connect(addr)?;
-            match client.remove(key) {
+            let mut client = KvsClient::connect(addr).await?;
+            match client.remove(key).await {
                 Ok(()) => {}
                 Err(KvsError::KeyNotFound) => {
                     eprintln!("Key not found");
@@ -86,8 +87,8 @@ fn main() -> Result<()> {
             let addr: SocketAddr = addr.parse()?;
             let keys: Vec<String> = (0..1000).map(|i| format!("fixed_key_{:06}", i)).collect();
             for k in &keys {
-                let mut client = KvsClient::connect(addr)?;
-                if let Err(e) = client.set(k.clone(), "abcdefghijklmnopqrstuvwxyz0123456789".to_string()) {
+                let mut client = KvsClient::connect(addr).await?;
+                if let Err(e) = client.set(k.clone(), "abcdefghijklmnopqrstuvwxyz0123456789".to_string()).await {
                     eprintln!("write set failed: {}", e);
                 }
             }

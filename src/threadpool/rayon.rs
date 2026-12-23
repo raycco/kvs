@@ -5,6 +5,7 @@ use rayon::ThreadPoolBuilder;
 use std::sync::Arc;
 
 ///
+#[derive(Clone)]
 pub struct RayonThreadPool {
     pool: Arc<rayon::ThreadPool>,
 }

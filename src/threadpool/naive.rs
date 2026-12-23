@@ -4,6 +4,7 @@ use crate::error::Result;
 use std::thread;
 
 ///
+#[derive(Clone)]
 pub struct NaiveThreadPool;
 
 impl ThreadPool for NaiveThreadPool {

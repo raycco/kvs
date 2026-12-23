@@ -10,6 +10,7 @@ use std::panic;
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
 ///
+#[derive(Clone)]
 pub struct SharedQueueThreadPool {
     sender: Sender<Job>,
 }

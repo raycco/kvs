@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use log::LevelFilter;
 use std::{net::SocketAddr, process::exit};
 use kvs::{KvsClient, KvsError, Result};
+use tokio::runtime::Runtime;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -51,48 +52,50 @@ enum Cmd {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    env_logger::builder().filter_level(LevelFilter::Info).init();
-    let cli = Cli::parse();
+fn main() -> Result<()> {
+    let rt = Runtime::new()?;
+    rt.block_on(async { 
+        env_logger::builder().filter_level(LevelFilter::Info).init();
+        let cli = Cli::parse();
 
-    match cli.cmd {
-        Cmd::Set { key, value, addr } => {
-            let addr: SocketAddr = addr.parse()?;
-            let mut client = KvsClient::connect(addr).await?;
-            client.set(key, value).await?;
-        },
-        Cmd::Get { key, addr } => {
-            let addr: SocketAddr = addr.parse()?;
-            let mut client = KvsClient::connect(addr).await?;
-            if let Some(value) = client.get(key).await? {
-                println!("{}", value);
-            } else {
-                println!("Key not found");
-            }
-        },
-        Cmd::Rm { key, addr } => {
-            let addr: SocketAddr = addr.parse()?;
-            let mut client = KvsClient::connect(addr).await?;
-            match client.remove(key).await {
-                Ok(()) => {}
-                Err(KvsError::KeyNotFound) => {
-                    eprintln!("Key not found");
-                    exit(1);
+        match cli.cmd {
+            Cmd::Set { key, value, addr } => {
+                let addr: SocketAddr = addr.parse()?;
+                let client = KvsClient::connect(addr).await?;
+                client.set(key, value).await?;
+            },
+            Cmd::Get { key, addr } => {
+                let addr: SocketAddr = addr.parse()?;
+                let client = KvsClient::connect(addr).await?;
+                if let Some(value) = client.get(key).await? {
+                    println!("{}", value);
+                } else {
+                    println!("Key not found");
                 }
-                Err(e) => return Err(e),
-            }
-        },
-        Cmd::Compact { addr } => {
-            let addr: SocketAddr = addr.parse()?;
-            let keys: Vec<String> = (0..1000).map(|i| format!("fixed_key_{:06}", i)).collect();
-            for k in &keys {
-                let mut client = KvsClient::connect(addr).await?;
-                if let Err(e) = client.set(k.clone(), "abcdefghijklmnopqrstuvwxyz0123456789".to_string()).await {
-                    eprintln!("write set failed: {}", e);
+            },
+            Cmd::Rm { key, addr } => {
+                let addr: SocketAddr = addr.parse()?;
+                let client = KvsClient::connect(addr).await?;
+                match client.remove(key).await {
+                    Ok(()) => {}
+                    Err(KvsError::KeyNotFound) => {
+                        eprintln!("Key not found");
+                        exit(1);
+                    }
+                    Err(e) => return Err(e),
+                }
+            },
+            Cmd::Compact { addr } => {
+                let addr: SocketAddr = addr.parse()?;
+                let keys: Vec<String> = (0..1000).map(|i| format!("fixed_key_{:06}", i)).collect();
+                for k in &keys {
+                    let client = KvsClient::connect(addr).await?;
+                    if let Err(e) = client.set(k.clone(), "abcdefghijklmnopqrstuvwxyz0123456789".to_string()).await {
+                        eprintln!("write set failed: {}", e);
+                    }
                 }
             }
-        }
-    };
-    Ok(())
+        };
+        Ok(())
+    })
 }

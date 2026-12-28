@@ -87,7 +87,7 @@ fn main() -> Result<()> {
             },
             Cmd::Compact { addr } => {
                 let addr: SocketAddr = addr.parse()?;
-                let keys: Vec<String> = (0..1000).map(|i| format!("fixed_key_{:06}", i)).collect();
+                let keys: Vec<String> = (0..10000).map(|i| format!("fixed_key_{:06}", i)).collect();
                 for k in &keys {
                     let client = KvsClient::connect(addr).await?;
                     if let Err(e) = client.set(k.clone(), "abcdefghijklmnopqrstuvwxyz0123456789".to_string()).await {

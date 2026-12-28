@@ -1,5 +1,5 @@
 use clap::Parser;
-use kvs::threadpool::{RayonThreadPool, ThreadPool};
+use kvs::threadpool::{RayonThreadPool, SharedQueueThreadPool, ThreadPool};
 use log::{Record, error, info};
 use std::io::Write;
 use std::env::current_dir;
@@ -145,8 +145,10 @@ fn main() -> Result<()> {
     info!("start server, engine: {}, addr: {}", selected_engine.as_str(), addr);
 
     match selected_engine {
-        EngineKind::Kvs => run_with(KvsStore::open(current_dir()?)?, addr)?,
-        EngineKind::Sled => run_with(SledStore::open(current_dir()?)?,addr)?,
+        EngineKind::Kvs => run_with(KvsStore::<SharedQueueThreadPool>::open(
+            current_dir()?, num_cpus::get() as usize)?, addr)?,
+        EngineKind::Sled => run_with(SledStore::<SharedQueueThreadPool>::open(
+            current_dir()?, num_cpus::get() as usize)?,addr)?,
     };
 
     Ok(())

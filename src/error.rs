@@ -11,6 +11,9 @@ pub enum KvsError {
     /// IO error.
     #[error("{0}")]
     AddrParseError(#[from] AddrParseError),
+    /// sled error.
+    #[error("{0}")]
+    SledError(#[from] sled::Error),
     /// Serialization or deserialization error.
     #[error("{0}")]
     Serde(#[from] serde_json::Error),
@@ -45,6 +48,9 @@ pub enum KvsError {
     /// existing requested
     #[error("engine mismatch: data uses {0}, requested {1}")]
     EngineMismatch(String, String),
+    /// SegmentFrozen
+    #[error("segment frozen")]
+    SegmentFrozen,
 }
 
 /// Result type for kvs.

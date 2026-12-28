@@ -10,6 +10,7 @@ use crate::common::{Request, Response, StopHandle};
 use crate::engines::KvsEngine;
 use crate::threadpool::ThreadPool;
 use std::io::{ErrorKind, Read, Write};
+use futures::executor::block_on;
 
 /// The server of a key value store.
 pub struct KvsServer<E: KvsEngine, P: ThreadPool> {
@@ -92,7 +93,7 @@ impl <E: KvsEngine, P: ThreadPool> KvsServer<E, P> {
         info!("kvs server handle connection request: {:?}", req);
 
         let resp = match req {
-            Request::Set { key, value } => match engine.set(key, value) {
+            Request::Set { key, value } => match block_on(engine.set(key, value)) {
                 Ok(_) => Response::Ok,
                 Err(KvsError::KeyNotFound) => Response::KeyNotFound,
                 Err(KvsError::Io(e)) => Response::Error(format!("io: {}", e)),
@@ -100,12 +101,12 @@ impl <E: KvsEngine, P: ThreadPool> KvsServer<E, P> {
                 Err(KvsError::ServerError(s)) => Response::Error(s),
                 Err(_) => Response::Error("unexpected error".to_string()),
             },
-            Request::Get { key } => match engine.get(key) {
+            Request::Get { key } => match block_on(engine.get(key)) {
                 Ok(Some(v)) => Response::Value(v),
                 Ok(None) => Response::KeyNotFound,
                 Err(e) => Response::Error(e.to_string()),
             },
-            Request::Rm { key } => match engine.remove(key) {
+            Request::Rm { key } => match block_on(engine.remove(key)) {
                 Ok(_) => Response::Ok,
                 Err(KvsError::KeyNotFound) => Response::KeyNotFound,
                 Err(e) => Response::Error(e.to_string()),

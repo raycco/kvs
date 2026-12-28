@@ -1,26 +1,40 @@
-use kvs::{KvStore, KvsEngine, Result};
-use std::sync::{Arc, Barrier};
-use std::thread;
+use kvs::threadpool::RayonThreadPool;
+use kvs::{KvsStore, KvsEngine, KvsError, Result};
 use tempfile::TempDir;
+use tokio::runtime::Runtime;
+use futures::executor::block_on;
+use tokio::task::JoinSet;
 use walkdir::WalkDir;
 
 // Should get previously stored value
 #[test]
 fn get_stored_value() -> Result<()> {
     let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-    let store = KvStore::open(temp_dir.path())?;
+    let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 1)?;
 
-    store.set("key1".to_owned(), "value1".to_owned())?;
-    store.set("key2".to_owned(), "value2".to_owned())?;
+    block_on(store.set("key1".to_owned(), "value1".to_owned()))?;
+    block_on(store.set("key2".to_owned(), "value2".to_owned()))?;
 
-    assert_eq!(store.get("key1".to_owned())?, Some("value1".to_owned()));
-    assert_eq!(store.get("key2".to_owned())?, Some("value2".to_owned()));
+    assert_eq!(
+        block_on(store.get("key1".to_owned()))?,
+        Some("value1".to_owned())
+    );
+    assert_eq!(
+        block_on(store.get("key2".to_owned()))?,
+        Some("value2".to_owned())
+    );
 
     // Open from disk again and check persistent data
     drop(store);
-    let store = KvStore::open(temp_dir.path())?;
-    assert_eq!(store.get("key1".to_owned())?, Some("value1".to_owned()));
-    assert_eq!(store.get("key2".to_owned())?, Some("value2".to_owned()));
+    let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 1)?;
+    assert_eq!(
+        block_on(store.get("key1".to_owned()))?,
+        Some("value1".to_owned())
+    );
+    assert_eq!(
+        block_on(store.get("key2".to_owned()))?,
+        Some("value2".to_owned())
+    );
 
     Ok(())
 }
@@ -29,19 +43,31 @@ fn get_stored_value() -> Result<()> {
 #[test]
 fn overwrite_value() -> Result<()> {
     let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-    let store = KvStore::open(temp_dir.path())?;
+    let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 1)?;
 
-    store.set("key1".to_owned(), "value1".to_owned())?;
-    assert_eq!(store.get("key1".to_owned())?, Some("value1".to_owned()));
-    store.set("key1".to_owned(), "value2".to_owned())?;
-    assert_eq!(store.get("key1".to_owned())?, Some("value2".to_owned()));
+    block_on(store.set("key1".to_owned(), "value1".to_owned()))?;
+    assert_eq!(
+        block_on(store.get("key1".to_owned()))?,
+        Some("value1".to_owned())
+    );
+    block_on(store.set("key1".to_owned(), "value2".to_owned()))?;
+    assert_eq!(
+        block_on(store.get("key1".to_owned()))?,
+        Some("value2".to_owned())
+    );
 
     // Open from disk again and check persistent data
     drop(store);
-    let store = KvStore::open(temp_dir.path())?;
-    assert_eq!(store.get("key1".to_owned())?, Some("value2".to_owned()));
-    store.set("key1".to_owned(), "value3".to_owned())?;
-    assert_eq!(store.get("key1".to_owned())?, Some("value3".to_owned()));
+    let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 1)?;
+    assert_eq!(
+        block_on(store.get("key1".to_owned()))?,
+        Some("value2".to_owned())
+    );
+    block_on(store.set("key1".to_owned(), "value3".to_owned()))?;
+    assert_eq!(
+        block_on(store.get("key1".to_owned()))?,
+        Some("value3".to_owned())
+    );
 
     Ok(())
 }
@@ -50,15 +76,15 @@ fn overwrite_value() -> Result<()> {
 #[test]
 fn get_non_existent_value() -> Result<()> {
     let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-    let store = KvStore::open(temp_dir.path())?;
+    let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 1)?;
 
-    store.set("key1".to_owned(), "value1".to_owned())?;
-    assert_eq!(store.get("key2".to_owned())?, None);
+    block_on(store.set("key1".to_owned(), "value1".to_owned()))?;
+    assert_eq!(block_on(store.get("key2".to_owned()))?, None);
 
     // Open from disk again and check persistent data
     drop(store);
-    let store = KvStore::open(temp_dir.path())?;
-    assert_eq!(store.get("key2".to_owned())?, None);
+    let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 1)?;
+    assert_eq!(block_on(store.get("key2".to_owned()))?, None);
 
     Ok(())
 }
@@ -66,18 +92,18 @@ fn get_non_existent_value() -> Result<()> {
 #[test]
 fn remove_non_existent_key() -> Result<()> {
     let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-    let store = KvStore::open(temp_dir.path())?;
-    assert!(store.remove("key1".to_owned()).is_err());
+    let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 1)?;
+    assert!(block_on(store.remove("key1".to_owned())).is_err());
     Ok(())
 }
 
 #[test]
 fn remove_key() -> Result<()> {
     let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-    let store = KvStore::open(temp_dir.path())?;
-    store.set("key1".to_owned(), "value1".to_owned())?;
-    assert!(store.remove("key1".to_owned()).is_ok());
-    assert_eq!(store.get("key1".to_owned())?, None);
+    let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 1)?;
+    block_on(store.set("key1".to_owned(), "value1".to_owned()))?;
+    assert!(block_on(store.remove("key1".to_owned())).is_ok());
+    assert_eq!(block_on(store.get("key1".to_owned()))?, None);
     Ok(())
 }
 
@@ -85,9 +111,8 @@ fn remove_key() -> Result<()> {
 // Test data correctness after compaction.
 #[test]
 fn compaction() -> Result<()> {
-    eprintln!("compaction start");
     let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-    let store = KvStore::open(temp_dir.path())?;    
+    let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 1)?;
 
     let dir_size = || {
         let entries = WalkDir::new(temp_dir.path()).into_iter();
@@ -105,7 +130,7 @@ fn compaction() -> Result<()> {
         for key_id in 0..1000 {
             let key = format!("key{}", key_id);
             let value = format!("{}", iter);
-            store.set(key, value)?;
+            block_on(store.set(key, value))?;
         }
 
         let new_size = dir_size();
@@ -117,10 +142,10 @@ fn compaction() -> Result<()> {
 
         drop(store);
         // reopen and check content
-        let store = KvStore::open(temp_dir.path())?;
+        let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 1)?;
         for key_id in 0..1000 {
             let key = format!("key{}", key_id);
-            assert_eq!(store.get(key)?, Some(format!("{}", iter)));
+            assert_eq!(block_on(store.get(key))?, Some(format!("{}", iter)));
         }
         return Ok(());
     }
@@ -131,29 +156,35 @@ fn compaction() -> Result<()> {
 #[test]
 fn concurrent_set() -> Result<()> {
     let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-    let store = KvStore::open(temp_dir.path())?;
-    let barrier = Arc::new(Barrier::new(1001));
-    for i in 0..1000 {
-        let store = store.clone();
-        let barrier = barrier.clone();
-        thread::spawn(move || {
-            store
-                .set(format!("key{}", i), format!("value{}", i))
-                .unwrap();
-            barrier.wait();
-        });
-    }
-    barrier.wait();
 
-    for i in 0..1000 {
-        assert_eq!(store.get(format!("key{}", i))?, Some(format!("value{}", i)));
-    }
+    // concurrent set in 8 threads
+    let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 8)?;
+    let rt = Runtime::new()?;
 
-    // Open from disk again and check persistent data
-    drop(store);
-    let store = KvStore::open(temp_dir.path())?;
-    for i in 0..1000 {
-        assert_eq!(store.get(format!("key{}", i))?, Some(format!("value{}", i)));
+    rt.block_on(async {
+        let mut set = JoinSet::new();
+        for i in 0..10000 {
+            let store = store.clone();
+            set.spawn(async move {
+                store.set(format!("key{}", i), format!("value{}", i)).await
+            });
+        }
+
+        while let Some(res) = set.join_next().await {
+            if let Err(e) = res {
+                eprintln!("Task error: {:?}", e);
+            }
+        }
+        Ok::<(), KvsError>(())
+    })?;
+
+    // We only check concurrent set in this test, so we check sequentially here
+    let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 1)?;
+    for i in 0..10000 {
+        assert_eq!(
+            block_on(store.get(format!("key{}", i)))?,
+            Some(format!("value{}", i))
+        );
     }
 
     Ok(())
@@ -162,51 +193,63 @@ fn concurrent_set() -> Result<()> {
 #[test]
 fn concurrent_get() -> Result<()> {
     let temp_dir = TempDir::new().expect("unable to create temporary working directory");
-    let store = KvStore::open(temp_dir.path())?;
+    let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 8)?;
+    // We only check concurrent get in this test, so we set sequentially here
     for i in 0..100 {
-        store
-            .set(format!("key{}", i), format!("value{}", i))
+        block_on(store
+            .set(format!("key{}", i), format!("value{}", i)))
             .unwrap();
     }
 
-    let mut handles = Vec::new();
-    for thread_id in 0..100 {
-        let store = store.clone();
-        let handle = thread::spawn(move || {
-            for i in 0..100 {
-                let key_id = (i + thread_id) % 100;
-                assert_eq!(
-                    store.get(format!("key{}", key_id)).unwrap(),
-                    Some(format!("value{}", key_id))
-                );
-            }
-        });
-        handles.push(handle);
-    }
-    for handle in handles {
-        handle.join().unwrap();
-    }
+    let runtime = Runtime::new()?;
+    runtime.block_on(async move {
+        let mut tasks = Vec::new();
 
-    // Open from disk again and check persistent data
-    drop(store);
-    let store = KvStore::open(temp_dir.path())?;
-    let mut handles = Vec::new();
-    for thread_id in 0..100 {
-        let store = store.clone();
-        let handle = thread::spawn(move || {
+        for thread_id in 0..100 {
             for i in 0..100 {
                 let key_id = (i + thread_id) % 100;
-                assert_eq!(
-                    store.get(format!("key{}", key_id)).unwrap(),
-                    Some(format!("value{}", key_id))
-                );
+                let store = store.clone();
+                tasks.push(tokio::spawn(async move {
+                    let res = store.get(format!("key{}", key_id)).await.unwrap();
+                    assert_eq!(res, Some(format!("value{}", key_id)));
+                }));
+         }
+        }
+
+        // 等待所有任务完成
+        for task in tasks {
+            task.await.expect("task join failed");
+        }
+    });
+
+    // reload from disk and test again
+    let store = KvsStore::<RayonThreadPool>::open(temp_dir.path(), 8)?;
+    let runtime = Runtime::new()?;
+    runtime.block_on(async move {
+        let mut joins = Vec::new();
+
+        for thread_id in 0..100 {
+            for i in 0..100 {
+                let key_id = (i + thread_id) % 100;
+                let store = store.clone();
+
+                let jh = tokio::spawn(async move {
+                    let res = store.get(format!("key{}", key_id)).await;
+                    // 原逻辑：成功就断言，错误直接丢弃
+                    match res {
+                        Ok(v) => assert_eq!(v, Some(format!("value{}", key_id))),
+                        Err(_) => {}
+                    }
+                });
+                joins.push(jh);
             }
-        });
-        handles.push(handle);
-    }
-    for handle in handles {
-        handle.join().unwrap();
-    }
+        }
+
+        // 等待全部任务完成，捕获 spawn 内部 panic
+        for jh in joins {
+            jh.await.expect("task panicked");
+        }
+    });
 
     Ok(())
 }

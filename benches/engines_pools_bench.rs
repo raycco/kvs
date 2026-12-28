@@ -1,12 +1,13 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use log::{LevelFilter, error};
 use tempfile::TempDir;
+use tokio::runtime::Runtime;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::thread;
 use crossbeam_utils::sync::WaitGroup;
 
-use kvs::{KvsEngine, KvsStore, SledStore};
+use kvs::{KvsEngine, KvsError, KvsStore, SledStore};
 use kvs::{KvsServer, KvsClient};
 use kvs::threadpool::{ThreadPool, SharedQueueThreadPool, RayonThreadPool};
 use kvs::Result;
@@ -41,7 +42,7 @@ fn start_server<E, P, FE, FP>(
 where
     E: KvsEngine + Send + 'static,
     P: ThreadPool + Send + 'static,
-    FE: FnOnce(&Path) -> Result<E>,
+    FE: FnOnce(&Path, usize) -> Result<E>,
     FP: FnOnce(usize) -> Result<P>,
 {
     // 先 bind :0 拿到一个空闲端口，拿到地址
@@ -53,7 +54,7 @@ where
 
     let pool = pool_factory(n_threads)?;
     let temp_dir = TempDir::new().expect("create temp dir");
-    let store = engine_factory(temp_dir.path())?;
+    let store = engine_factory(temp_dir.path(), num_cpus::get() as usize)?;
     let (mut server, stop_handle) = KvsServer::new(server_addr, store, pool)?;
 
     let thread_handle = thread::spawn(move || {
@@ -92,15 +93,24 @@ fn write_kvs<P: ThreadPool>(
                     clipool.put(client);
                 }
             }*/
-            let mut client = match KvsClient::connect(addr) {
-                Ok(c) => c,
+
+            // 在这个线程本地新建 runtime
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build() {
+                Ok(r) => r,
                 Err(e) => {
-                    error!("write connect failed: {}", e);
+                    error!("build runtime failed: {}", e);
                     return;
                 }
             };
-            if let Err(e) = client.set(k, FIXED_VAL.to_string()) {
-                error!("write set failed: {}", e);
+            let res = rt.block_on(async {
+                let client = KvsClient::connect(addr).await?;
+                client.set(k, FIXED_VAL.to_string()).await?;
+                Ok::<(), KvsError>(())
+            });
+            if let Err(e) = res {
+                error!("write failed: {}", e);
             }
             drop(wg); // -1
         });
@@ -119,7 +129,7 @@ fn bench_write<E, P, FE, FP>(
 where
     E: KvsEngine + Send + 'static,
     P: ThreadPool + Send + 'static,
-    FE: Fn(&Path) -> Result<E> + Clone,
+    FE: Fn(&Path, usize) -> Result<E> + Clone,
     FP: Fn(usize) -> Result<P> + Clone,
 {
     let thread_counts = thread_counts();
@@ -155,44 +165,86 @@ fn bench_read<E, P, FE, FP>(
     pool_factory: FP,
 )
 where
-    E: KvsEngine + Send + 'static,
+    E: KvsEngine + Send + Sync + 'static,
     P: ThreadPool + Send + 'static,
-    FE: Fn(&Path) -> Result<E> + Clone,
+    FE: Fn(&Path, usize) -> Result<E> + Clone,
     FP: Fn(usize) -> Result<P> + Clone,
 {
     let thread_counts = thread_counts();
     let keys = fixed_keys();
+    let fixed_val = FIXED_VAL.to_string();
 
     for &n in &thread_counts {
         c.bench_with_input(
             BenchmarkId::new(name, n),
             &n,
-            |b, &n_threads| {
+            |b, &_n_threads| {
                 let (addr, handle, stop) = start_server(
-                    n_threads,
+                    n,
                     engine_factory.clone(),
                     pool_factory.clone(),
                 )
                 .expect("start server failed");
 
-                let tpool = SharedQueueThreadPool::new(THREAD_COUNT_MAX).expect("create thread pool");
+                let tpool = SharedQueueThreadPool::new(THREAD_COUNT_MAX)
+                    .expect("create thread pool");
+
                 write_kvs(&tpool, addr.clone(), keys.clone()).unwrap();
 
+                // 提前建好一个 tokio runtime，给每一轮迭代复用
+                //let rt = Runtime::new().unwrap();
                 b.iter(|| {
+                    // 在这个线程本地新建 runtime
                     let wg = WaitGroup::new();
                     for k in &keys {
                         let k = k.clone();
-                        let wg = wg.clone();
                         let server_addr = addr.clone();
+                        let expected = fixed_val.clone();
+                        let wg = wg.clone();
                         tpool.spawn(move || {
-                            let mut client = KvsClient::connect(server_addr).expect("connect client");
-                            let val = client.get(k).expect("client get");
-                            assert_eq!(val, Some(FIXED_VAL.to_string()));
-                            drop(wg);
+                            let rt = match tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build() {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        error!("build runtime failed: {}", e);
+                                        return;
+                                    }
+                                };
+                            let res = rt.block_on(async {
+                                let client = KvsClient::connect(server_addr).await?;
+                                let val = client.get(k).await?;
+                                assert_eq!(val, Some(expected));
+                                Ok::<(), KvsError>(())
+                            });
+                            if let Err(e) = res {
+                                error!("read failed: {}", e);
+                            }
+                            drop(wg); // -1
                         });
                     }
                     wg.wait();
+                    /*rt.block_on(async {
+                        let mut tasks = Vec::new();
+                        for k in &keys {
+                            let k = k.clone();
+                            let server_addr = addr.clone();
+                            let expected = fixed_val.clone();
+
+                            let jh = tokio::spawn(async move {
+                                let client = KvsClient::connect(server_addr).await.expect("connect client");
+                                let val = client.get(k).await.expect("client get");
+                                assert_eq!(val, Some(expected));
+                            });
+                            tasks.push(jh);
+                        }
+
+                        for jh in tasks {
+                            jh.await.expect("client task panic");
+                        }
+                    })*/
                 });
+
                 stop.stop();
                 handle.join().expect("server thread join panic");
             },
@@ -205,7 +257,7 @@ fn bench_kvs_shared_write(c: &mut Criterion) {
     bench_write(
         c,
         "kvs_shared_write",
-        |path| KvsStore::open(path),
+        |path, threads| KvsStore::<SharedQueueThreadPool>::open(path, threads),
         |sz| SharedQueueThreadPool::new(sz),
     );
 }
@@ -215,7 +267,7 @@ fn bench_kvs_shared_read(c: &mut Criterion) {
     bench_read(
         c,
         "kvs_shared_read",
-        |path| KvsStore::open(path),
+        |path, threads| KvsStore::<SharedQueueThreadPool>::open(path, threads),
         |sz| SharedQueueThreadPool::new(sz),
     );
 }
@@ -225,7 +277,7 @@ fn bench_sled_shared_write(c: &mut Criterion) {
     bench_write(
         c,
         "sled_shared_write",
-        |path| SledStore::open(path),
+        |path, threads| SledStore::<SharedQueueThreadPool>::open(path, threads),
         |sz| SharedQueueThreadPool::new(sz),
     );
 }
@@ -235,7 +287,7 @@ fn bench_sled_shared_read(c: &mut Criterion) {
     bench_read(
         c,
         "sled_shared_read",
-        |path| SledStore::open(path),
+        |path, threads| SledStore::<SharedQueueThreadPool>::open(path, threads),
         |sz| SharedQueueThreadPool::new(sz),
     );
 }
@@ -245,7 +297,7 @@ fn bench_kvs_rayon_write(c: &mut Criterion) {
     bench_write(
         c,
         "kvs_rayon_write",
-        |path| KvsStore::open(path),
+        |path, threads| KvsStore::<SharedQueueThreadPool>::open(path, threads),
         |sz| RayonThreadPool::new(sz),
     );
 }
@@ -255,7 +307,7 @@ fn bench_kvs_rayon_read(c: &mut Criterion) {
     bench_read(
         c,
         "kvs_rayon_read",
-        |path| KvsStore::open(path),
+        |path, threads| KvsStore::<SharedQueueThreadPool>::open(path, threads),
         |sz| RayonThreadPool::new(sz),
     );
 }
@@ -265,7 +317,7 @@ fn bench_sled_rayon_write(c: &mut Criterion) {
     bench_write(
         c,
         "sled_rayon_write",
-        |path| SledStore::open(path),
+        |path, threads| SledStore::<SharedQueueThreadPool>::open(path, threads),
         |sz| RayonThreadPool::new(sz),
     );
 }
@@ -275,21 +327,21 @@ fn bench_sled_rayon_read(c: &mut Criterion) {
     bench_read(
         c,
         "sled_rayon_read",
-        |path| SledStore::open(path),
+        |path, threads| SledStore::<SharedQueueThreadPool>::open(path, threads),
         |sz| RayonThreadPool::new(sz),
     );
 }
 
 fn all_benches(c: &mut Criterion) {
     env_logger::builder().filter_level(LevelFilter::Warn).init();
-    //bench_kvs_shared_write(c);
+    bench_kvs_shared_write(c);
     bench_kvs_shared_read(c);
-    //bench_sled_shared_write(c);
+    bench_sled_shared_write(c);
     bench_sled_shared_read(c);
-    /*bench_kvs_rayon_write(c);
+    bench_kvs_rayon_write(c);
     bench_kvs_rayon_read(c);
     bench_sled_rayon_write(c);
-    bench_sled_rayon_read(c);*/
+    bench_sled_rayon_read(c);
 }
 
 criterion_group!(benches, all_benches);

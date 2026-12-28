@@ -1,4 +1,6 @@
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use futures::executor::block_on;
+use kvs::threadpool::SharedQueueThreadPool;
 use rand::RngExt;
 use tempfile::TempDir;
 use std::path::Path;
@@ -22,20 +24,20 @@ fn random_string(min: usize, max: usize) -> String {
 fn bench_write<E, F>(c: &mut Criterion, name: &str, open: F)
 where
     E: KvsEngine,
-    F: Fn(&Path) -> Result<E> + Clone,
+    F: Fn(&Path, usize) -> Result<E> + Clone,
 {
     c.bench_function(name, |b| {
         b.iter_with_setup(
             || {
                 let dir = TempDir::new().unwrap();
-                let store = open(dir.path()).unwrap();
+                let store = open(dir.path(), num_cpus::get() as usize).unwrap();
                 (dir, store)
             },
             |(_dir, store)| {
                 for _ in 0..WRITE_COUNT {
                     let k = random_string(MIN_LEN, MAX_LEN);
                     let v = random_string(MIN_LEN, MAX_LEN);
-                    store.set(k, v).unwrap();
+                    block_on(store.set(k, v)).unwrap();
                 }
             },
         )
@@ -46,16 +48,16 @@ where
 fn bench_read<E, F>(c: &mut Criterion, name: &str, open: F)
 where
     E: KvsEngine,
-    F: Fn(&Path) -> Result<E> + Clone,
+    F: Fn(&Path, usize) -> Result<E> + Clone,
 {
     c.bench_function(name, |b| {
         let dir = TempDir::new().unwrap();
-        let store = open(dir.path()).unwrap();
+        let store = open(dir.path(), num_cpus::get() as usize).unwrap();
         let mut keys = Vec::with_capacity(READ_COUNT);
         for _ in 0..READ_COUNT {
             let k = random_string(MIN_LEN, MAX_LEN);
             let v = random_string(MIN_LEN, MAX_LEN);
-            store.set(k.clone(), v).unwrap();
+            block_on(store.set(k.clone(), v)).unwrap();
             keys.push(k);
         }
 
@@ -73,7 +75,7 @@ where
             // routine：计时内，只跑 get，move 进去，不再 clone
             |batch| {
                 for k in batch {
-                    store.get(k).unwrap();
+                    block_on(store.get(k)).unwrap();
                 }
             },
             BatchSize::SmallInput,
@@ -82,10 +84,10 @@ where
 }
 
 fn all_benches(c: &mut Criterion) {
-    bench_write(c, "kvs_write",|p| KvsStore::open(p));
-    bench_write(c, "sled_write", |p| SledStore::open(p));
-    bench_read(c, "kvs_read", |p| KvsStore::open(p));
-    bench_read(c, "sled_read", |p| SledStore::open(p));
+    bench_write(c, "kvs_write",|path, threads| KvsStore::<SharedQueueThreadPool>::open(path, threads));
+    bench_write(c, "sled_write", |path, threads| SledStore::<SharedQueueThreadPool>::open(path, threads));
+    bench_read(c, "kvs_read", |path, threads| KvsStore::<SharedQueueThreadPool>::open(path, threads));
+    bench_read(c, "sled_read", |path, threads| SledStore::<SharedQueueThreadPool>::open(path, threads));
 }
 
 criterion_group!(benches, all_benches);

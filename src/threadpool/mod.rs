@@ -5,7 +5,7 @@
 use crate::error::Result;
 
 /// Trait for a thread pool.
-pub trait ThreadPool: Clone + Send + 'static {
+pub trait ThreadPool: Clone + Send + Sync + 'static {
     /// 创建池，参数 threads 代表目标线程数
     fn new(threads: usize) -> Result<Self>
     where Self: Sized;

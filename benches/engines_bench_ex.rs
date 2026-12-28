@@ -1,10 +1,14 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use log::{LevelFilter, error};
+use log::{LevelFilter, Record, error};
+use std::io::Write;
 use tempfile::TempDir;
+use tokio::runtime::Runtime;
 use std::path::Path;
+use std::thread;
+use std::time::SystemTime;
 use crossbeam_utils::sync::WaitGroup;
 
-use kvs::{KvsEngine, KvsStore, SledStore};
+use kvs::{KvsEngine, KvsError, KvsStore, SledStore};
 use kvs::threadpool::{ThreadPool, SharedQueueThreadPool};
 use kvs::Result;
 
@@ -29,17 +33,21 @@ fn write_kvs<E: KvsEngine, P: ThreadPool>(
         let wg = wg.clone(); // +1
         let store = store.clone();
         tpool.spawn(move || {
-            /*let res = clipool.take();
-            if let Ok(mut client) = res {
-                error!("1 {k}");
-                let ok = client.set(k.clone(), FIXED_VAL.to_string()).is_ok();
-                error!("2 {k}");
-                if ok {
-                    clipool.put(client);
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build() {
+                Ok(r) => r,
+                Err(e) => {
+                    error!("build runtime failed: {}", e);
+                    return;
                 }
-            }*/
-            if let Err(e) = store.set(k, FIXED_VAL.to_string()) {
-                error!("write set failed: {}", e);
+            };
+            let res = rt.block_on(async {
+                store.set(k, FIXED_VAL.to_string()).await?;
+                Ok::<(), KvsError>(())
+            });
+            if let Err(e) = res {
+                error!("write failed: {}", e);
             }
             drop(wg); // -1
         });
@@ -56,14 +64,14 @@ fn bench_write<E, FE>(
 )
 where
     E: KvsEngine + Send + 'static,
-    FE: Fn(&Path) -> Result<E> + Clone,
+    FE: Fn(&Path, usize) -> Result<E> + Clone,
 {
     let keys = fixed_keys();
     c.bench_function(
         name,
         |b| {
             let temp_dir = TempDir::new().expect("create temp dir");
-            let store = engine_factory(temp_dir.path()).expect("create store");
+            let store = engine_factory(temp_dir.path(), num_cpus::get() as usize).expect("create store");
 
             let tpool = SharedQueueThreadPool::new(THREAD_COUNT_MAX).expect("create thread pool");
             b.iter(|| {
@@ -80,32 +88,41 @@ fn bench_read<E, FE>(
 )
 where
     E: KvsEngine + Send + 'static,
-    FE: Fn(&Path) -> Result<E> + Clone,
+    FE: Fn(&Path, usize) -> Result<E> + Clone,
 {
     let keys = fixed_keys();
+    let fixed_val = FIXED_VAL.to_string();
 
     c.bench_function(
         name,
         |b| {
             let temp_dir = TempDir::new().expect("create temp dir");
-            let store = engine_factory(temp_dir.path()).expect("create store");
+            let store = engine_factory(temp_dir.path(), num_cpus::get() as usize).expect("create store");
 
             let tpool = SharedQueueThreadPool::new(THREAD_COUNT_MAX).expect("create thread pool");
             write_kvs(&tpool, store.clone(), keys.clone()).unwrap();
 
+            // 提前建好一个 tokio runtime，给每一轮迭代复用
+            let rt = Runtime::new().unwrap();
             b.iter(|| {
-                let wg = WaitGroup::new();
-                for k in &keys {
-                    let k = k.clone();
-                    let wg = wg.clone();
-                    let store = store.clone();
-                    tpool.spawn(move || {
-                        let val = store.get(k).expect("client get");
-                        assert_eq!(val, Some(FIXED_VAL.to_string()));
-                        drop(wg);
-                    });
-                }
-                wg.wait();
+                
+                rt.block_on(async {
+                    let mut tasks = Vec::new();
+                    for k in &keys {
+                        let k = k.clone();
+                        let expected = fixed_val.clone();
+                        let store = store.clone();
+                        let jh = tokio::spawn(async move {
+                            let val = store.get(k).await.expect("store get");
+                            assert_eq!(val, Some(expected));
+                        });
+                        tasks.push(jh);
+                    }
+
+                    for jh in tasks {
+                        jh.await.expect("store task panic");
+                    }
+                })
             });
         },
     );
@@ -117,7 +134,7 @@ fn bench_kvs_shared_write(c: &mut Criterion) {
     bench_write(
         c,
         "kvs_shared_write",
-        |path| KvsStore::open(path)
+        |path, threads| KvsStore::<SharedQueueThreadPool>::open(path, threads)
     );
 }
 
@@ -126,7 +143,7 @@ fn bench_kvs_shared_read(c: &mut Criterion) {
     bench_read(
         c,
         "kvs_shared_read",
-        |path| KvsStore::open(path)
+        |path, threads| KvsStore::<SharedQueueThreadPool>::open(path, threads)
     );
 }
 
@@ -135,7 +152,7 @@ fn bench_sled_shared_write(c: &mut Criterion) {
     bench_write(
         c,
         "sled_shared_write",
-        |path| SledStore::open(path)
+        |path, threads| SledStore::<SharedQueueThreadPool>::open(path, threads)
     );
 }
 
@@ -144,12 +161,38 @@ fn bench_sled_shared_read(c: &mut Criterion) {
     bench_read(
         c,
         "sled_shared_read",
-        |path| SledStore::open(path)
+        |path, threads| SledStore::<SharedQueueThreadPool>::open(path, threads)
     );
 }
 
+fn format_log(buf: &mut env_logger::fmt::Formatter, record: &Record<'_>) -> std::io::Result<()> {
+    let tid = thread::current().id();
+    let file = record.file().unwrap_or("?");
+    let filename = Path::new(file)
+        .file_name()
+        .and_then(|os| os.to_str())
+        .unwrap_or("?");
+    let line = record.line().unwrap_or(0);
+    let now = SystemTime::now();
+    let dt = chrono::DateTime::<chrono::Utc>::from(now);
+
+    writeln!(
+        buf,
+        "[{} {:?} {} {}:{}] {}",
+        dt.format("%Y-%m-%dT%H:%M:%S%.3fZ"), // %.3f 毫秒,
+        tid,
+        record.level(),
+        filename,
+        line,
+        record.args()
+    )
+}
+
 fn all_benches(c: &mut Criterion) {
-    env_logger::builder().filter_level(LevelFilter::Warn).init();
+    env_logger::builder()
+        .format(format_log)
+        .filter_level(LevelFilter::Error)
+        .init();
     bench_kvs_shared_write(c);
     bench_kvs_shared_read(c);
     bench_sled_shared_write(c);

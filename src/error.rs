@@ -45,6 +45,9 @@ pub enum KvsError {
     /// existing requested
     #[error("engine mismatch: data uses {0}, requested {1}")]
     EngineMismatch(String, String),
+    ///
+    #[error("segment frozen")]
+    SegmentFrozen
 }
 
 /// Result type for kvs.

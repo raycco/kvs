@@ -5,8 +5,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use arc_swap::ArcSwap;
 use crossbeam_skiplist::SkipMap;
 use log::{error, info};
@@ -48,6 +48,8 @@ pub struct KvStore {
     path: PathBuf,
     segments: Arc<ArcSwap<Vec<Segment>>>,
     active: Arc<ArcSwap<Active>>,
+    compacting: Arc<AtomicBool>,
+    rotating: Arc<AtomicBool>
 }
 
 impl KvStore {
@@ -83,6 +85,8 @@ impl KvStore {
             path,
             segments: Arc::new(ArcSwap::new(Arc::new(frozen))),
             active: Arc::new(ArcSwap::new(active)),
+            compacting: Arc::new(AtomicBool::new(false)),
+            rotating: Arc::new(AtomicBool::new(false))
         })
     }
 
@@ -91,20 +95,7 @@ impl KvStore {
     /// If the key already exists, the previous value will be overwritten.
     pub fn set(&self, key: String, value: String) -> Result<()> {
         let cmd = Command::Set { key: key.clone(), value };
-        let active = self.active.load_full();
-        active.write_cmd(key, cmd)?;
-
-        let size = active.size.load(Ordering::SeqCst);
-        if size > SEGMENT_MAX_SIZE {
-            let next_active_id = self.active.load_full().id + 1;
-            self.rotate_active(next_active_id)?;
-        }
-
-        // compact 触发，compact 内部会再替换一次冻结列表
-        let total_uncompacted: u64 = self.segments.load_full().iter().map(|s| s.size).sum();
-        if total_uncompacted > COMPACTION_THRESHOLD {
-            self.compact()?;
-        }
+        self.write_command(key, cmd)?;
         Ok(())
     }
 
@@ -114,8 +105,39 @@ impl KvStore {
             return Err(KvsError::KeyNotFound);
         }
         let cmd = Command::Rm { key: key.clone() };
-        let active = self.active.load_full();
-        active.write_cmd(key, cmd)?;
+        self.write_command(key, cmd)?;
+        Ok(())
+    }
+
+    fn write_command(&self, key: String, cmd: Command) -> Result<()> {
+        let active = loop {
+            let active = self.active.load_full();
+            match active.write_cmd(key.clone(), cmd.clone()) {
+                Ok(()) => break active,
+                Err(KvsError::SegmentFrozen) => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+
+        let size = active.size.load(Ordering::SeqCst);
+        if size > SEGMENT_MAX_SIZE {
+            if self.rotating.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                let next_active_id = active.id + 1;
+                self.rotate_active(next_active_id)?;
+                self.rotating.store(false, Ordering::SeqCst);
+            }
+        }
+
+        // compact 触发，compact 内部会再替换一次冻结列表
+        let total_uncompacted: u64 = self.segments.load_full().iter().map(|s| s.size).sum();
+        if total_uncompacted > COMPACTION_THRESHOLD {
+            if self.compacting.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                self.compact()?;
+                self.compacting.store(false, Ordering::SeqCst);
+            }
+        }
         Ok(())
     }
 
@@ -147,6 +169,7 @@ impl KvStore {
 
     fn rotate_active(&self, new_active_id: u64) -> Result<()> {
         let active = self.active.load_full();
+        active.freeze_and_wait();
         let segment = Segment::new(&self.path, active.id)?;
 
         // 生成新版本冻结列表
@@ -162,8 +185,7 @@ impl KvStore {
     }
 
     fn compact(&self) -> Result<()> {
-        let segments = self.segments.load_full();
-        if segments.is_empty() {
+        if self.segments.load_full().is_empty() {
             return Ok(());
         }
 
@@ -171,6 +193,8 @@ impl KvStore {
         let next_active_id = compact_seg_id + 1;
 
         self.rotate_active(next_active_id)?;
+
+        let segments = self.segments.load_full();
 
         // 合并：保留最新一条记录
         let mut view = HashMap::new();
@@ -208,7 +232,7 @@ impl KvStore {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 enum Command {
     Set { key: String, value: String },
     Rm { key: String },
@@ -345,6 +369,9 @@ struct Active {
     index: SkipMap<String, u64>,
     cache: SkipMap<String, String>,
     size: Arc<AtomicU64>,
+    rotating: Arc<AtomicBool>,
+    inflight: Mutex<u64>,
+    cv: Condvar,
 }
 
 impl Active {
@@ -377,10 +404,23 @@ impl Active {
             index,
             cache: SkipMap::new(),
             size: Arc::new(AtomicU64::new(0)),
+            rotating: Arc::new(AtomicBool::new(false)),
+            inflight: Mutex::new(0),
+            cv: Condvar::new(),
         })
     }
 
-    fn write_cmd(&self, key: String, cmd: Command) -> Result<u64> {
+    fn write_cmd(&self, key: String, cmd: Command) -> Result<()> {
+        if self.rotating.load(Ordering::SeqCst) {
+            return Err(KvsError::SegmentFrozen);
+        }
+
+        // 计数 +1
+        {
+            let mut guard = self.inflight.lock().unwrap();
+            *guard += 1;
+        }
+
         let mut writer: std::sync::MutexGuard<'_, File> = self.writer.lock().unwrap();
         let offset = writer.stream_position()?;
         write_command_varint(&mut *writer, &cmd)?;
@@ -398,7 +438,14 @@ impl Active {
             }
         }
         self.size.store(end, Ordering::SeqCst);
-        Ok(end)
+
+        // 计数 -1，通知等待者
+        {
+            let mut guard = self.inflight.lock().unwrap();
+            *guard -= 1;
+            self.cv.notify_one();
+        }
+        Ok(())
     }
 
     fn read_from_offset(&self, offset: u64) -> Result<Option<String>> {
@@ -408,6 +455,14 @@ impl Active {
         match cmd {
             Command::Set { value, .. } => Ok(Some(value)),
             Command::Rm { .. } => Ok(None),
+        }
+    }
+
+    fn freeze_and_wait(&self) {
+        self.rotating.store(true, Ordering::SeqCst);
+        let mut guard = self.inflight.lock().unwrap();
+        while *guard > 0 {
+            guard = self.cv.wait(guard).unwrap();
         }
     }
 }

@@ -1,13 +1,18 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use log::{LevelFilter, error};
+use futures::executor::block_on;
+use log::{LevelFilter, error, info, warn};
 use tempfile::TempDir;
+use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
+use tokio::time::Instant;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 use crossbeam_utils::sync::WaitGroup;
 
-use kvs::{KvsEngine, KvsError, KvsStore, SledStore};
+use kvs::{ClientPool, KvsEngine, KvsError, KvsStore, SledStore};
 use kvs::{KvsServer, KvsClient};
 use kvs::threadpool::{ThreadPool, SharedQueueThreadPool, RayonThreadPool};
 use kvs::Result;
@@ -71,31 +76,50 @@ fn fixed_keys() -> Vec<String> {
     (0..KV_COUNT).map(|i| format!("fixed_key_{:06}", i)).collect()
 }
 
+/// 等待服务端监听就绪，超时返回错误
+async fn wait_server_ready(addr: SocketAddr, timeout: Duration) -> Result<()> {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        match TcpStream::connect(addr).await {
+            Ok(_stream) => {
+                // 连上就可以，这条探测连接直接丢弃
+                return Ok(());
+            }
+            Err(e) => {
+                // 只有连接被拒绝才重试；其他错误直接返回
+                //if let Some(io_err) = e.downcast::<std::io::Error>() {
+                    if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                //}
+                return Err(KvsError::from(e));
+            }
+        }
+    }
+    Err(KvsError::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("server at {addr} did not become ready in {timeout:?}"),
+    )))
+}
+
 fn write_kvs<P: ThreadPool>(
     tpool: &P,
     addr: SocketAddr,
-    keys: Vec<String>
+    keys: Vec<String>,
+    rt: Arc<tokio::runtime::Runtime>,
+    cpool: Arc<ClientPool>,
 ) -> Result<()> {
     let wg = WaitGroup::new();
 
     for k in &keys {
         let k = k.clone();
-        let addr = addr;
         let wg = wg.clone(); // +1
-
+        let cpool = cpool.clone();
+        let rt = rt.clone();
         tpool.spawn(move || {
-            /*let res = clipool.take();
-            if let Ok(mut client) = res {
-                error!("1 {k}");
-                let ok = client.set(k.clone(), FIXED_VAL.to_string()).is_ok();
-                error!("2 {k}");
-                if ok {
-                    clipool.put(client);
-                }
-            }*/
-
             // 在这个线程本地新建 runtime
-            let rt = match tokio::runtime::Builder::new_current_thread()
+            /*let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build() {
                 Ok(r) => r,
@@ -108,9 +132,20 @@ fn write_kvs<P: ThreadPool>(
                 let client = KvsClient::connect(addr).await?;
                 client.set(k, FIXED_VAL.to_string()).await?;
                 Ok::<(), KvsError>(())
+            });*/
+            let res = rt.block_on(async {
+                let client = cpool.take().await?;
+                let set_res = client.set(k.clone(), FIXED_VAL.to_string()).await;
+                if set_res.is_ok() {
+                    warn!("set success, {}", k.clone());
+                    cpool.put(client).await;
+                } else {
+                    error!("set failed, discard connection");
+                }
+                Ok::<(), KvsError>(())
             });
             if let Err(e) = res {
-                error!("write failed: {}", e);
+                error!("task err: {}", e);
             }
             drop(wg); // -1
         });
@@ -148,9 +183,17 @@ where
                 .expect("start server failed");
 
                 let tpool = SharedQueueThreadPool::new(THREAD_COUNT_MAX).expect("create thread pool");
+                let rt = Arc::new(tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap());
+                rt.block_on(wait_server_ready(addr, Duration::from_secs(3)))
+                    .expect("server wait ready timeout");
+                let cpool = Arc::new(rt.block_on(ClientPool::new(addr, 32)).expect("msg"));
                 b.iter(|| {
-                    write_kvs(&tpool, addr.clone(), keys.clone()).unwrap();
+                    write_kvs(&tpool, addr.clone(), keys.clone(), rt.clone(), cpool.clone()).unwrap();
                 });
+                rt.block_on(cpool.destroy());
                 stop.stop();
                 handle.join().expect("server thread join panic");
             },
@@ -189,7 +232,14 @@ where
                 let tpool = SharedQueueThreadPool::new(THREAD_COUNT_MAX)
                     .expect("create thread pool");
 
-                write_kvs(&tpool, addr.clone(), keys.clone()).unwrap();
+                let rt = Arc::new(tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap());
+                rt.block_on(wait_server_ready(addr, Duration::from_secs(3)))
+                    .expect("server wait ready timeout");
+                let cpool = Arc::new(rt.block_on(ClientPool::new(addr, 32)).expect("msg"));
+                write_kvs(&tpool, addr.clone(), keys.clone(), rt.clone(), cpool.clone()).unwrap();
 
                 // 提前建好一个 tokio runtime，给每一轮迭代复用
                 //let rt = Runtime::new().unwrap();
@@ -201,8 +251,10 @@ where
                         let server_addr = addr.clone();
                         let expected = fixed_val.clone();
                         let wg = wg.clone();
+                        let cpool = cpool.clone();
+                        let rt = rt.clone();
                         tpool.spawn(move || {
-                            let rt = match tokio::runtime::Builder::new_current_thread()
+                            /*let rt = match tokio::runtime::Builder::new_current_thread()
                                 .enable_all()
                                 .build() {
                                     Ok(r) => r,
@@ -219,6 +271,21 @@ where
                             });
                             if let Err(e) = res {
                                 error!("read failed: {}", e);
+                            }*/
+                            let res = rt.block_on(async {
+                                let client = cpool.take().await?;
+                                let val = client.get(k.clone()).await;
+                                if val.is_ok() {
+                                    warn!("get success, {}", k.clone());
+                                    cpool.put(client).await;
+                                    assert_eq!(val.unwrap(), Some(expected));
+                                } else {
+                                    error!("get failed, discard connection");
+                                }
+                                Ok::<(), KvsError>(())
+                            });
+                            if let Err(e) = res {
+                                error!("task err: {}", e);
                             }
                             drop(wg); // -1
                         });
@@ -245,6 +312,7 @@ where
                     })*/
                 });
 
+                rt.block_on(cpool.destroy());
                 stop.stop();
                 handle.join().expect("server thread join panic");
             },
@@ -333,7 +401,7 @@ fn bench_sled_rayon_read(c: &mut Criterion) {
 }
 
 fn all_benches(c: &mut Criterion) {
-    env_logger::builder().filter_level(LevelFilter::Warn).init();
+    env_logger::builder().filter_level(LevelFilter::Error).init();
     bench_kvs_shared_write(c);
     bench_kvs_shared_read(c);
     bench_sled_shared_write(c);

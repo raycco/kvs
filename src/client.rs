@@ -69,5 +69,5 @@ impl KvsClient {
             Response::Error(msg) => Err(KvsError::ServerError(msg)),
             _ => Err(KvsError::UnexpectedResponse),
         }
-    }    
+    }
 }

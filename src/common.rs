@@ -29,6 +29,6 @@ pub struct StopHandle {
 impl StopHandle {
     ///
     pub fn stop(&self) {
-        self.should_stop.store(true, Ordering::Relaxed);
+        self.should_stop.store(true, Ordering::SeqCst);
     }
 }

@@ -4,9 +4,10 @@ use tempfile::TempDir;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::thread;
+use std::time::Duration;
 use crossbeam_utils::sync::WaitGroup;
 
-use kvs::{KvsEngine, KvsStore, SledStore};
+use kvs::{ClientGuard, ClientPool, KvsEngine, KvsStore, SledStore};
 use kvs::{KvsServer, KvsClient};
 use kvs::threadpool::{ThreadPool, SharedQueueThreadPool, RayonThreadPool};
 use kvs::Result;
@@ -15,6 +16,7 @@ use kvs::StopHandle;
 const FIXED_VAL: &str = "abcdefghijklmnopqrstuvwxyz0123456789";
 const KV_COUNT: u32 = 1000;
 const THREAD_COUNT_MAX: usize = 128;
+const CONN_COUNT_MAX: usize = 128;
 
 /// 获取要测试的线程数序列：1,2,4,8,... 直到 2*cores
 fn thread_counts() -> Vec<usize> {
@@ -73,34 +75,29 @@ fn fixed_keys() -> Vec<String> {
 fn write_kvs<P: ThreadPool>(
     tpool: &P,
     addr: SocketAddr,
-    keys: Vec<String>
+    keys: Vec<String>,
+    cpool: ClientPool
 ) -> Result<()> {
     let wg = WaitGroup::new();
 
     for k in &keys {
         let k = k.clone();
-        let addr = addr;
         let wg = wg.clone(); // +1
+        let cpool = cpool.clone();
 
         tpool.spawn(move || {
-            /*let res = clipool.take();
-            if let Ok(mut client) = res {
-                error!("1 {k}");
-                let ok = client.set(k.clone(), FIXED_VAL.to_string()).is_ok();
-                error!("2 {k}");
-                if ok {
-                    clipool.put(client);
-                }
-            }*/
-            let mut client = match KvsClient::connect(addr) {
+            let mut guard = ClientGuard::new(cpool.clone(), cpool.get().expect("client take"));
+            let client = guard.client();
+            /*let mut cli = match KvsClient::connect(addr) {
                 Ok(c) => c,
                 Err(e) => {
                     error!("write connect failed: {}", e);
                     return;
                 }
-            };
+            };*/
             if let Err(e) = client.set(k, FIXED_VAL.to_string()) {
                 error!("write set failed: {}", e);
+                guard.discard();
             }
             drop(wg); // -1
         });
@@ -138,8 +135,9 @@ where
                 .expect("start server failed");
 
                 let tpool = SharedQueueThreadPool::new(THREAD_COUNT_MAX).expect("create thread pool");
+                let cpool = ClientPool::new(addr, CONN_COUNT_MAX, Duration::from_secs(30));
                 b.iter(|| {
-                    write_kvs(&tpool, addr.clone(), keys.clone()).unwrap();
+                    write_kvs(&tpool, addr.clone(), keys.clone(), cpool.clone()).unwrap();
                 });
                 stop.stop();
                 handle.join().expect("server thread join panic");
@@ -176,8 +174,9 @@ where
                 .expect("start server failed");
 
                 let tpool = SharedQueueThreadPool::new(THREAD_COUNT_MAX).expect("create thread pool");
-                write_kvs(&tpool, addr.clone(), keys.clone()).unwrap();
-
+                let cpool = ClientPool::new(addr, CONN_COUNT_MAX, Duration::from_secs(30));
+                write_kvs(&tpool, addr.clone(), keys.clone(), cpool.clone()).unwrap();
+                
                 b.iter(|| {
                     let wg = WaitGroup::new();
                     for k in &keys {
@@ -186,7 +185,7 @@ where
                         let server_addr = addr.clone();
                         tpool.spawn(move || {
                             let mut client = KvsClient::connect(server_addr).expect("connect client");
-                            let val = client.get(k).expect("client get");
+                            let val = client.get(k).expect("cmd get");
                             assert_eq!(val, Some(FIXED_VAL.to_string()));
                             drop(wg);
                         });
@@ -286,10 +285,10 @@ fn all_benches(c: &mut Criterion) {
     bench_kvs_shared_read(c);
     bench_sled_shared_write(c);
     bench_sled_shared_read(c);
-    /*bench_kvs_rayon_write(c);
+    bench_kvs_rayon_write(c);
     bench_kvs_rayon_read(c);
     bench_sled_rayon_write(c);
-    bench_sled_rayon_read(c);*/
+    bench_sled_rayon_read(c);
 }
 
 criterion_group!(benches, all_benches);

@@ -21,6 +21,7 @@ use kvs::StopHandle;
 const FIXED_VAL: &str = "abcdefghijklmnopqrstuvwxyz0123456789";
 const KV_COUNT: u32 = 1000;
 const THREAD_COUNT_MAX: usize = 128;
+const CONN_COUNT_MAX: usize = 128;
 
 /// 获取要测试的线程数序列：1,2,4,8,... 直到 2*cores
 fn thread_counts() -> Vec<usize> {
@@ -118,17 +119,7 @@ fn write_kvs<P: ThreadPool>(
         let cpool = cpool.clone();
         let rt = rt.clone();
         tpool.spawn(move || {
-            // 在这个线程本地新建 runtime
-            /*let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build() {
-                Ok(r) => r,
-                Err(e) => {
-                    error!("build runtime failed: {}", e);
-                    return;
-                }
-            };
-            let res = rt.block_on(async {
+            /*let res = rt.block_on(async {
                 let client = KvsClient::connect(addr).await?;
                 client.set(k, FIXED_VAL.to_string()).await?;
                 Ok::<(), KvsError>(())
@@ -189,7 +180,8 @@ where
                     .unwrap());
                 rt.block_on(wait_server_ready(addr, Duration::from_secs(3)))
                     .expect("server wait ready timeout");
-                let cpool = Arc::new(rt.block_on(ClientPool::new(addr, 32)).expect("msg"));
+                let cpool = Arc::new(rt.block_on(
+                    ClientPool::new(addr, CONN_COUNT_MAX)).expect("create client pool"));
                 b.iter(|| {
                     write_kvs(&tpool, addr.clone(), keys.clone(), rt.clone(), cpool.clone()).unwrap();
                 });
@@ -238,13 +230,11 @@ where
                     .unwrap());
                 rt.block_on(wait_server_ready(addr, Duration::from_secs(3)))
                     .expect("server wait ready timeout");
-                let cpool = Arc::new(rt.block_on(ClientPool::new(addr, 32)).expect("msg"));
+                let cpool = Arc::new(rt.block_on(
+                    ClientPool::new(addr, CONN_COUNT_MAX)).expect("create client pool"));
                 write_kvs(&tpool, addr.clone(), keys.clone(), rt.clone(), cpool.clone()).unwrap();
 
-                // 提前建好一个 tokio runtime，给每一轮迭代复用
-                //let rt = Runtime::new().unwrap();
                 b.iter(|| {
-                    // 在这个线程本地新建 runtime
                     let wg = WaitGroup::new();
                     for k in &keys {
                         let k = k.clone();
@@ -254,15 +244,6 @@ where
                         let cpool = cpool.clone();
                         let rt = rt.clone();
                         tpool.spawn(move || {
-                            /*let rt = match tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build() {
-                                    Ok(r) => r,
-                                    Err(e) => {
-                                        error!("build runtime failed: {}", e);
-                                        return;
-                                    }
-                                };
                             let res = rt.block_on(async {
                                 let client = KvsClient::connect(server_addr).await?;
                                 let val = client.get(k).await?;
@@ -271,8 +252,8 @@ where
                             });
                             if let Err(e) = res {
                                 error!("read failed: {}", e);
-                            }*/
-                            let res = rt.block_on(async {
+                            }
+                            /*let res = rt.block_on(async {
                                 let client = cpool.take().await?;
                                 let val = client.get(k.clone()).await;
                                 if val.is_ok() {
@@ -286,7 +267,7 @@ where
                             });
                             if let Err(e) = res {
                                 error!("task err: {}", e);
-                            }
+                            }*/
                             drop(wg); // -1
                         });
                     }

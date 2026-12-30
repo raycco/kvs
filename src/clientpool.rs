@@ -47,7 +47,6 @@ impl ClientPool {
 
         let mut guard = self.inner.lock().await;
         if let Some(c) = guard.free.pop() {
-            warn!("get {}", guard.addr);
             return Ok(c);
         }
         // 池子里没有空闲，新建
@@ -60,7 +59,6 @@ impl ClientPool {
             return;
         }
         let mut guard = self.inner.lock().await;
-        warn!("put {}", guard.addr);
         guard.free.push(client);
     }
 

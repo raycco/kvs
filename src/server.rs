@@ -82,7 +82,7 @@ impl<E: KvsEngine + Clone + Send + Sync + 'static, P: ThreadPool> KvsServer<E, P
 
         let mut events = mio::Events::with_capacity(1024);
 
-        while !stop_flag.load(Ordering::Relaxed) {
+        while !stop_flag.load(Ordering::SeqCst) {
             poll.poll(&mut events, Some(std::time::Duration::from_millis(100)))?;
 
             for event in events.iter() {
